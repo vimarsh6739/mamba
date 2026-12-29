@@ -33,7 +33,7 @@ from mamba_ssm.ops.triton.ssd_chunk_state import _chunk_state_fwd, _chunk_state_
 from mamba_ssm.ops.triton.ssd_chunk_state import _chunk_state_bwd_ddAcs_stable
 from mamba_ssm.ops.triton.ssd_chunk_state import chunk_state, chunk_state_ref
 from mamba_ssm.ops.triton.ssd_chunk_state import chunk_state_varlen
-from mamba_ssm.ops.triton.ssd_state_passing import _state_passing_fwd, _state_passing_bwd
+from mamba_ssm.ops.triton.ssd_state_passing import _state_passing_fwd, _state_passing_vjp
 from mamba_ssm.ops.triton.ssd_state_passing import state_passing, state_passing_ref
 from mamba_ssm.ops.triton.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_bwd_dz, _chunk_scan_bwd_dstates
 from mamba_ssm.ops.triton.ssd_chunk_scan import _chunk_scan_bwd_dC, _chunk_scan_bwd_dcb
@@ -442,8 +442,9 @@ def _mamba_chunk_scan_combined_bwd(dout, x, dt, A, B, C, out, chunk_size, D=None
                                       dt_limit=dt_limit)
     CB = _bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)
     states = _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=seq_idx, states_in_fp32=True)
-    states, _ = _state_passing_fwd(rearrange(states, "... p n -> ... (p n)"), dA_cumsum[:, :, :, -1],
-                                   initial_states=rearrange(initial_states, "... p n -> ... (p n)") if initial_states is not None else None,
+    chunk_inputs = rearrange(states, "... p n -> ... (p n)")
+    initial = rearrange(initial_states, "... p n -> ... (p n)") if initial_states is not None else None
+    states, _ = _state_passing_fwd(chunk_inputs, dA_cumsum[..., -1], initial,
                                    seq_idx=seq_idx, chunk_size=chunk_size)
     states = rearrange(states, "... (p n) -> ... p n", n=dstate)
     if z is not None:
@@ -458,22 +459,16 @@ def _mamba_chunk_scan_combined_bwd(dout, x, dt, A, B, C, out, chunk_size, D=None
     # Do computation in fp32 but convert dstates and states to fp16/bf16 since dstates and states
     # will be used in matmul in the next kernels. When state_dtype is set, keep them in that
     # dtype instead so the backward consumes states at the same precision the forward used.
-    dstates, ddA_chunk_cumsum, dinitial_states, states = _state_passing_bwd(
-        rearrange(states, "... p n -> ... (p n)"),
-        dA_cumsum[:, :, :, -1],
-        rearrange(dstates, "... p n -> ... (p n)"),
+    dstates, ddA_chunk_cumsum, dinitial_states = _state_passing_vjp(
+        chunk_inputs, dA_cumsum[..., -1], rearrange(dstates, "... p n -> ... (p n)"),
         dfinal_states=rearrange(dfinal_states, "... p n -> ... (p n)") if dfinal_states is not None else None,
-        seq_idx=seq_idx,
-        has_initial_states=initial_states is not None,
-        dstates_dtype=state_dtype if state_dtype is not None else x.dtype,
-        states_dtype=state_dtype if state_dtype is not None else x.dtype,
-        chunk_size=chunk_size,
+        initial_states=initial, seq_idx=seq_idx, chunk_size=chunk_size,
     )
-    # dstates has length nchunks, containing the gradient to states of chunk 0 at index 0 and
-    # gradient to the final states at index (nchunks - 1)
-    # states has length nchunks, containing the initial states at index 0 and the state for chunk (nchunks - 2) at index (nchunks - 1)
-    # The final states is not stored.
-    states = rearrange(states, "... (p n) -> ... p n", n=dstate)
+    state_precision = state_dtype if state_dtype is not None else x.dtype
+    states = states.to(state_precision)
+    dstates = dstates.to(state_precision)
+    if dinitial_states is not None:
+        dinitial_states = dinitial_states.to(state_precision)
     dstates = rearrange(dstates, "... (p n) -> ... p n", n=dstate)
     dinitial_states = rearrange(dinitial_states, "... (p n) -> ... p n", n=dstate) if dinitial_states is not None else None
     dx, ddt, dD_from_x = _chunk_scan_chunk_state_bwd_dx(x, dt, dA_cumsum, B, CB, dout, dstates, D=D, seq_idx=seq_idx, dx=dx)

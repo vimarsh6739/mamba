@@ -1,0 +1,50 @@
+import pytest
+import torch
+
+from mamba_ssm.ops.triton.ssd_state_passing import _state_passing_fwd, _state_passing_vjp, state_passing
+
+
+@pytest.mark.parametrize("initial,packed", [(True, False), (False, False), (True, True)])
+def test_state_passing(initial, packed):
+    torch.manual_seed(39)
+    b, n, h, d = 2, 5, 3, 129
+    values = [torch.randn(b, n, h, d, device="cuda"),
+              -torch.rand(b, h, n, 3, device="cuda")[..., 1]]
+    if initial:
+        values.append(torch.randn(b, h, d, device="cuda"))
+    for x in values:
+        x.requires_grad_()
+    orig = [x.detach().clone() for x in values]
+    states, log_decay, *init = values
+    inputs = [v.detach().double().requires_grad_() for v in values]
+    chunks, logs, *start = inputs
+    cu = (torch.arange(71, device="cuda") // 23).int().expand(b, -1).contiguous()
+    if packed:
+        result = _state_passing_fwd(states, log_decay, init[0], seq_idx=cu, chunk_size=16)
+    else:
+        result = state_passing(*values)
+    prev = start[0] if start else torch.zeros_like(chunks[:, 0])
+    history = []
+    last_id = 0
+    for i in range(n):
+        history.append(prev)
+        scale = logs[:, :, i].exp()
+        if packed:
+            ids = cu[:, min((i + 1) * 16, 71) - 1]
+            scale = scale * (ids == last_id)[:, None]
+            last_id = ids
+        prev = chunks[:, i] + scale[..., None] * prev
+    ref = (torch.stack(history, 1), prev)
+    for got, want in zip(result, ref):
+        torch.testing.assert_close(got.double(), want, rtol=2e-6, atol=2e-6)
+    for zero in (False, True):
+        seeds = [(torch.zeros_like if zero else torch.randn_like)(v) for v in result]
+        before = [v.clone() for v in seeds]
+        want = torch.autograd.grad(ref, inputs, [g.double() for g in seeds], retain_graph=True)
+        if packed:
+            got = _state_passing_vjp(states, log_decay, *seeds, init[0], cu, 16)
+        else:
+            got = torch.autograd.grad(result, values, seeds, retain_graph=True)
+        for g, expected in zip(got, want, strict=True):
+            torch.testing.assert_close(g.double(), expected, rtol=1e-5, atol=1e-5)
+        assert all(torch.equal(a, b) for a, b in zip(orig + before, values + seeds))
