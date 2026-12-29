@@ -2,7 +2,12 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from mamba_ssm.ops.triton.ssd_bmm import _bmm_chunk_bwd, _bmm_chunk_fwd, _bmm_chunk_vjp
+from mamba_ssm.ops.triton.ssd_bmm import (
+    _bmm_chunk_bwd,
+    _bmm_chunk_fwd,
+    _bmm_chunk_vjp,
+    init_to_zero,
+)
 
 
 @pytest.mark.parametrize("grouped, private", [(False, False), (True, False), (True, True)])
@@ -48,3 +53,15 @@ def test_bmm_chunk(grouped, private, monkeypatch):
         torch.testing.assert_close(grad.double(), expected[0] + prior.double(), atol=1e-5, rtol=3e-6)
         assert torch.equal(residual, prior)
         assert all(torch.equal(x, y) for x, y in zip((a, b, seed), original))
+
+
+def test_bmm_init_to_zero_hook():
+    # External autotuners may import the original hook, even though the
+    # generated BMM initializes its own destinations.
+    target, untouched = torch.ones(2, 8).unbind()
+    hook = init_to_zero(("gradient", "unused"))
+    for value in (3, 9):
+        target.fill_(value)
+        hook({"gradient": target, "unused": None, "primal": untouched})
+        assert not target.count_nonzero()
+        assert torch.all(untouched == 1)
