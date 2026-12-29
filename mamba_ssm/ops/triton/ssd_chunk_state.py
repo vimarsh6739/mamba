@@ -4,11 +4,13 @@
 """
 
 import math
+from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
 import triton
 import triton.language as tl
+import vtc
 
 from einops import rearrange, repeat
 
@@ -53,6 +55,7 @@ def _chunk_cumsum_fwd_kernel(
     DT_SOFTPLUS: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr, BLOCK_SIZE_CHUNK: tl.constexpr,
+    PREFIX: tl.constexpr = True, PRIVATE_PARAMS: tl.constexpr = False,
 ):
     pid_b = tl.program_id(axis=0)
     pid_c = tl.program_id(axis=1)
@@ -60,6 +63,12 @@ def _chunk_cumsum_fwd_kernel(
     dt_ptr += pid_b * stride_dt_batch + pid_c * chunk_size * stride_dt_seqlen
     dt_out_ptr += pid_b * stride_dt_out_batch + pid_c * stride_dt_out_chunk
     dA_cumsum_ptr += pid_b * stride_dA_cs_batch + pid_c * stride_dA_cs_chunk
+
+    if PRIVATE_PARAMS:
+        # Give each chunk its own copy for deterministic parameter reductions.
+        A_ptr += (pid_b * tl.cdiv(seqlen, chunk_size) + pid_c) * nheads
+        if HAS_DT_BIAS:
+            dt_bias_ptr += (pid_b * tl.cdiv(seqlen, chunk_size) + pid_c) * nheads
 
     offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
     offs_c = tl.arange(0, BLOCK_SIZE_CHUNK)
@@ -82,96 +91,16 @@ def _chunk_cumsum_fwd_kernel(
     tl.store(dt_out_ptrs, dt, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size))
     A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
     dA = dt * A[:, None]
-    dA_cs = tl.cumsum(dA, axis=1)
+    # Combined SSD has already propagated through the prefix sum using
+    # stable chunk formulas. Standalone VJPs differentiate both outputs.
+    dA_cs = tl.cumsum(dA, axis=1) if PREFIX else dA
     tl.store(dA_cs_ptrs, dA_cs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size))
 
 
-@triton.autotune(
-    configs=autotune_configs([
-        triton.Config({'BLOCK_SIZE_H': 1}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-        triton.Config({'BLOCK_SIZE_H': 2}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-        triton.Config({'BLOCK_SIZE_H': 4}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-        triton.Config({'BLOCK_SIZE_H': 8}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-        triton.Config({'BLOCK_SIZE_H': 16}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-        triton.Config({'BLOCK_SIZE_H': 32}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-        triton.Config({'BLOCK_SIZE_H': 64}, pre_hook=init_to_zero(["dA_ptr", "ddt_bias_ptr"])),
-    ]),
-    key=['chunk_size', 'nheads'],
-)
-@triton.jit
-def _chunk_cumsum_bwd_kernel(
-    # Pointers to matrices
-    ddA_ptr, ddt_out_ptr, dt_ptr, A_ptr, dt_bias_ptr,
-    ddt_ptr, dA_ptr, ddt_bias_ptr,
-    # Matrix dimensions
-    batch, seqlen, nheads, chunk_size,
-    dt_min, dt_max,
-    # Strides
-    stride_ddA_batch, stride_ddA_chunk, stride_ddA_head, stride_ddA_csize,
-    stride_ddt_out_batch, stride_ddt_out_chunk, stride_ddt_out_head, stride_ddt_out_csize,
-    stride_dt_batch, stride_dt_seqlen, stride_dt_head,
-    stride_A_head,
-    stride_dt_bias_head,
-    stride_ddt_batch, stride_ddt_seqlen, stride_ddt_head,
-    stride_dA_batch, stride_dA_chunk, stride_dA_head,
-    stride_ddt_bias_batch, stride_ddt_bias_chunk, stride_ddt_bias_head,
-    # Meta-parameters
-    DT_SOFTPLUS: tl.constexpr,
-    HAS_DT_BIAS: tl.constexpr,
-    BLOCK_SIZE_H: tl.constexpr, BLOCK_SIZE_CHUNK: tl.constexpr,
-    DETERMINISTIC_REDUCTION: tl.constexpr,
-):
-    pid_b = tl.program_id(axis=0)
-    pid_c = tl.program_id(axis=1)
-    pid_h = tl.program_id(axis=2)
-    ddt_out_ptr += pid_b * stride_ddt_out_batch + pid_c * stride_ddt_out_chunk
-    ddA_ptr += pid_b * stride_ddA_batch + pid_c * stride_ddA_chunk
-    dt_ptr += pid_b * stride_dt_batch + pid_c * chunk_size * stride_dt_seqlen
-    ddt_ptr += pid_b * stride_ddt_batch + pid_c * chunk_size * stride_ddt_seqlen
-
-    offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
-    offs_c = tl.arange(0, BLOCK_SIZE_CHUNK)
-    ddt_out_ptrs = ddt_out_ptr + (offs_h[:, None] * stride_ddt_out_head + offs_c[None, :] * stride_ddt_out_csize)
-    ddA_ptrs = ddA_ptr + (offs_h[:, None] * stride_ddA_head + offs_c[None, :] * stride_ddA_csize)
-    dt_ptrs = dt_ptr + (offs_h[:, None] * stride_dt_head + offs_c[None, :] * stride_dt_seqlen)
-    ddt_ptrs = ddt_ptr + (offs_h[:, None] * stride_ddt_head + offs_c[None, :] * stride_ddt_seqlen)
-    A_ptrs = A_ptr + offs_h * stride_A_head
-    chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
-
-    ddA = tl.load(ddA_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
-    ddt_out = tl.load(ddt_out_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
-    A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
-    ddt = ddA * A[:, None] + ddt_out
-    dt = tl.load(dt_ptrs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), other=0.0).to(tl.float32)
-    if HAS_DT_BIAS:
-        dt_bias = tl.load(dt_bias_ptr + offs_h * stride_dt_bias_head, mask=offs_h < nheads, other=0.0).to(tl.float32)
-        dt += dt_bias[:, None]
-    if DT_SOFTPLUS:
-        dt_presoftplus = dt
-        dt = tl.where(dt <= 20.0, softplus(dt), dt)
-    clamp_mask = (dt < dt_min) | (dt > dt_max)
-    # As of Triton 2.2.0, tl.clamp is not available yet
-    # dt = tl.clamp(dt, dt_min, dt_max)
-    dt = tl.minimum(tl.maximum(dt, dt_min), dt_max)
-    dt = tl.where((offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), dt, 0.0)
-    ddt = tl.where((offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit), ddt, 0.0)
-    ddt = tl.where(clamp_mask, 0.0, ddt)
-    if DT_SOFTPLUS:
-        ddt = tl.where(dt_presoftplus <= 20.0, ddt * tl.sigmoid(dt_presoftplus), ddt)
-    tl.store(ddt_ptrs, ddt, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size_limit))
-    dA = tl.sum(ddA * dt, axis=1)
-    dA_ptr += pid_b * stride_dA_batch + pid_c * stride_dA_chunk
-    if DETERMINISTIC_REDUCTION:
-        tl.store(dA_ptr + offs_h * stride_dA_head, dA, mask=offs_h < nheads)
-    else:
-        tl.atomic_add(dA_ptr + offs_h * stride_dA_head, dA, mask=offs_h < nheads)
-    if HAS_DT_BIAS:
-        ddt_bias = tl.sum(ddt, axis=1)
-        ddt_bias_ptr += pid_b * stride_ddt_bias_batch + pid_c * stride_ddt_bias_chunk
-        if DETERMINISTIC_REDUCTION:
-            tl.store(ddt_bias_ptr + offs_h * stride_ddt_bias_head, ddt_bias, mask=offs_h < nheads)
-        else:
-            tl.atomic_add(ddt_bias_ptr + offs_h * stride_ddt_bias_head, ddt_bias, mask=offs_h < nheads)
+@lru_cache(None)
+def _cumsum_reverse(has_bias):
+    names = ("dt_ptr", "A_ptr") + (("dt_bias_ptr",) if has_bias else ())
+    return vtc.autodiff(_chunk_cumsum_fwd_kernel, fast_math=True, strong_zero=True, zeroed_grad_args=names)
 
 
 @triton.autotune(
@@ -742,71 +671,56 @@ def _chunk_cumsum_fwd(dt, A, chunk_size, dt_bias=None, dt_softplus=False, dt_lim
 
 
 def _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False, dt_limit=(0.0, float("inf")), ddt=None):
+    """SSD already supplies the gradient of the unscanned decay increments."""
+    return _chunk_cumsum_vjp(ddA, ddt_out, dt, A, dt_bias, dt_softplus, dt_limit, ddt, prefix=False)
+
+
+def _chunk_cumsum_vjp(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False,
+                      dt_limit=(0.0, float("inf")), ddt=None, *, prefix=True):
+    """Reverse both FP32 outputs. Keep deterministic partials in chunk order."""
     batch, seqlen, nheads = dt.shape
-    _, _, nchunks, chunk_size = ddA.shape
-    assert ddA.shape == (batch, nheads, nchunks, chunk_size)
-    assert ddt_out.shape == (batch, nheads, nchunks, chunk_size)
-    assert A.shape == (nheads,)
-    deterministic = use_deterministic_mode()
-    if dt_bias is not None:
-        assert dt_bias.shape == (nheads,)
-        if deterministic:
-            ddt_bias_workspace = torch.zeros(
-                batch, nchunks, nheads, device=dt.device, dtype=torch.float32
-            )
-            ddt_bias = torch.empty_like(dt_bias, dtype=torch.float32)
-            stride_ddt_bias_batch = ddt_bias_workspace.stride(0)
-            stride_ddt_bias_chunk = ddt_bias_workspace.stride(1)
+    chunk_size = ddA.shape[-1]
+    nchunks = triton.cdiv(seqlen, chunk_size)
+    assert ddA.shape == ddt_out.shape == (batch, nheads, nchunks, chunk_size)
+    assert A.shape == (nheads,) and (dt_bias is None or dt_bias.shape == A.shape)
+    dt = dt.contiguous()
+    private = use_deterministic_mode()
+
+    def param(value):
+        if value is None:
+            return None, None
+        if private:
+            value = value.expand(batch, nchunks, -1).contiguous()
         else:
-            ddt_bias_workspace = ddt_bias = torch.empty_like(
-                dt_bias, dtype=torch.float32
-            )
-            stride_ddt_bias_batch = 0
-            stride_ddt_bias_chunk = 0
-    else:
-        ddt_bias = None
-        ddt_bias_workspace = None
-        stride_ddt_bias_batch = 0
-        stride_ddt_bias_chunk = 0
-    if ddt is not None:
-        assert ddt.shape == dt.shape
-    else:
-        ddt = torch.empty_like(dt)
-    dA = torch.empty_like(A, dtype=torch.float32)
-    if deterministic:
-        dA_workspace = torch.zeros(
-            batch, nchunks, nheads, device=dt.device, dtype=torch.float32
-        )
-        stride_dA_batch = dA_workspace.stride(0)
-        stride_dA_chunk = dA_workspace.stride(1)
-    else:
-        dA_workspace = dA
-        stride_dA_batch = 0
-        stride_dA_chunk = 0
-    grid_chunk_cs = lambda META: (batch, nchunks, triton.cdiv(nheads, META['BLOCK_SIZE_H']))
+            value = value.contiguous()
+        grad = torch.zeros_like(value, dtype=torch.float32)
+        return vtc.Duplicated(value, grad), grad
+
+    rate, dA = param(A)
+    bias, dbias = param(dt_bias)
+    grad = torch.zeros_like(dt)
+    ddA, ddt_out = ddA.float().contiguous(), ddt_out.float().contiguous()
+    grid = lambda meta: (batch, nchunks, triton.cdiv(nheads, meta["BLOCK_SIZE_H"]))
+    reverse = _cumsum_reverse(dt_bias is not None)
     with torch.cuda.device(dt.device.index):
-        _chunk_cumsum_bwd_kernel[grid_chunk_cs](
-            ddA, ddt_out, dt, A, dt_bias, ddt, dA_workspace, ddt_bias_workspace if ddt_bias is not None else None,
-            batch, seqlen, nheads, chunk_size,
-            dt_limit[0], dt_limit[1],
-            ddA.stride(0), ddA.stride(2), ddA.stride(1), ddA.stride(3),
+        reverse[grid](
+            vtc.Duplicated(dt, grad), rate, bias, vtc.DuplicatedNoNeed.from_seed(ddt_out),
+            vtc.DuplicatedNoNeed.from_seed(ddA), batch, seqlen, nheads, chunk_size,
+            *dt_limit, *dt.stride(), 1, 1 if dt_bias is not None else 0,
             ddt_out.stride(0), ddt_out.stride(2), ddt_out.stride(1), ddt_out.stride(3),
-            dt.stride(0), dt.stride(1), dt.stride(2),
-            A.stride(0),
-            dt_bias.stride(0) if dt_bias is not None else 0,
-            ddt.stride(0), ddt.stride(1), ddt.stride(2),
-            stride_dA_batch, stride_dA_chunk, dA_workspace.stride(-1),
-            stride_ddt_bias_batch, stride_ddt_bias_chunk, (ddt_bias_workspace.stride(-1) if ddt_bias is not None else 0),
-            dt_softplus,
-            HAS_DT_BIAS=dt_bias is not None,
+            ddA.stride(0), ddA.stride(2), ddA.stride(1), ddA.stride(3),
+            dt_softplus, HAS_DT_BIAS=dt_bias is not None,
             BLOCK_SIZE_CHUNK=triton.next_power_of_2(chunk_size),
-            DETERMINISTIC_REDUCTION=deterministic,
+            PREFIX=prefix, PRIVATE_PARAMS=private,
         )
-    if deterministic:
-        dA.copy_(dA_workspace.sum(dim=(0, 1)))
-        if ddt_bias is not None:
-            ddt_bias.copy_(ddt_bias_workspace.sum(dim=(0, 1)))
-    return ddt, dA, ddt_bias
+    if private:
+        dA = dA.sum((0, 1))
+        if dbias is not None:
+            dbias = dbias.sum((0, 1))
+    if ddt is not None:
+        assert ddt.shape == grad.shape
+        grad = ddt.copy_(grad)
+    return grad, dA, dbias
 
 
 def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_fp32=True):
