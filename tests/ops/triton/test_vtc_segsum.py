@@ -1,3 +1,5 @@
+import itertools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -54,17 +56,18 @@ def test_segsum(consumer):
 
 
 @pytest.mark.parametrize("consumer", [True, False])
-def test_packed_segsum(consumer):
+@pytest.mark.parametrize("bounds", [[0, 13, 45, 68, 73], [0, 1, 2, 18, 34]])
+def test_packed_segsum(consumer, bounds):
+    # Include consecutive one-token sequences and exact multiples of the tile.
     c = 16
     torch.manual_seed(755)
-    bounds = [0, 13, 45, 68, 73]
     cu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
     n = bounds[-1]
     x = -torch.rand(1, 3, n, device="cuda") * 0.1 if consumer else torch.randn(1, 3, n, device="cuda") * 0.1
     leaf = x.double().requires_grad_()
     prefix, suffix = [], []
     matrix = leaf.new_zeros(1, 3, n // c + len(bounds) - 1, c, c)
-    for i, (start, end) in enumerate(zip(bounds, bounds[1:])):
+    for i, (start, end) in enumerate(itertools.pairwise(bounds)):
         p, s, m = reference(leaf[..., start:end], c)
         prefix.append(p)
         suffix.append(s)
