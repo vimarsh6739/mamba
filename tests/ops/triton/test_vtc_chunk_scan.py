@@ -5,12 +5,15 @@ import torch.nn.functional as F
 from mamba_ssm.ops.triton.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_vjp, chunk_scan
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "packed", "mixed"])
+@pytest.mark.parametrize("mode", ["gate", "plain", "packed", "mixed", "fp16", "bf16"])
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
     c, h, g, p, n = 64, 4, 2, 32, 32
     mixed = mode == "mixed"
+    gated_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mode)
+    if gated_dtype is not None:
+        mode = "gate"
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
     if mixed:
         c, p = 128, 80
@@ -34,9 +37,11 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         out, _ = _chunk_scan_fwd(*values, seq_idx=ids)
     else:
         B = rand(t, g, n) * 0.2
+        if gated_dtype is not None:
+            B, C, x, states = (v.to(gated_dtype) for v in (B, C, x, states))
         values = [B, C, x, dt, logs, states]
         if mode == "gate":
-            values += [torch.randn(h, p, device="cuda"), rand(t, h, p)]
+            values += [torch.randn(h, p, device="cuda"), rand(t, h, p).to(x.dtype)]
         out = chunk_scan(*(v.requires_grad_() for v in values))
     original = [v.clone() for v in values]
     leaves = [v.detach().double().requires_grad_() for v in values]
@@ -68,10 +73,11 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         ref = (ref + u * extra[0]) * F.silu(extra[1])
 
     def check(actual, reference, atol, rtol):
-        if mixed:
+        if mixed or gated_dtype is not None:
             error = (actual.double() - reference).abs()
-            assert error.norm() <= 0.015 * reference.norm()
-            assert error.max() <= 0.04 * reference.abs().max()
+            l2, peak = (0.003, 0.008) if gated_dtype == torch.float16 else (0.015, 0.04)
+            assert error.norm() <= l2 * reference.norm()
+            assert error.max() <= peak * reference.abs().max()
         else:
             torch.testing.assert_close(actual.double(), reference, atol=atol, rtol=rtol)
 

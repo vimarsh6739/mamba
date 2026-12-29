@@ -32,6 +32,14 @@ def init_to_zero(names):
     return lambda nargs: [nargs[name].zero_() for name in names if nargs[name] is not None]
 
 
+@triton.jit
+def _scan_product(a, b, REPLAY_FP32: tl.constexpr):
+    if REPLAY_FP32:
+        return tl.dot(a.to(tl.float32), b.to(tl.float32), input_precision="ieee")
+    else:
+        return tl.dot(a, b)
+
+
 @triton.autotune(
     configs=autotune_configs([
         triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 64}, num_stages=3, num_warps=8),
@@ -79,6 +87,11 @@ def _chunk_scan_fwd_kernel(
     AD_STATE: tl.constexpr = 0,
     PRIVATE: tl.constexpr = False,
 ):
+    # A narrow gated scan can stall CUDA 12.9 ptxas during reverse
+    # compilation. Use IEEE products in this replay only. The original
+    # casts of scaled CB and previous states still round the operands
+    # before promotion. The forward and autotune search are unchanged.
+    REPLAY_FP32: tl.constexpr = AD_CHUNK > 0 and HAS_Z and x_ptr.dtype.element_ty != tl.float32
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
     pid_b = pid_bc - pid_c * batch
@@ -133,14 +146,14 @@ def _chunk_scan_fwd_kernel(
             C = tl.load(C_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate), other=0.0)
             prev_states = tl.load(prev_states_ptrs, mask=(offs_k_dstate[:, None] < dstate) & (offs_n[None, :] < hdim), other=0.0)
             prev_states = prev_states.to(C_ptr.dtype.element_ty)
-            acc = tl.dot(C, prev_states) * scale_m[:, None]
+            acc = _scan_product(C, prev_states, REPLAY_FP32) * scale_m[:, None]
         else:
             for k in range(0, AD_STATE if AD_STATE else dstate, BLOCK_SIZE_K):
                 C = tl.load(C_ptrs + k * stride_C_dstate, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
                 # C = (C * scale_m[:, None]).to(C_ptr.dtype.element_ty)
                 prev_states = tl.load(prev_states_ptrs + k * stride_states_dstate, mask=(offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim), other=0.0)
                 prev_states = prev_states.to(C_ptr.dtype.element_ty)
-                acc += tl.dot(C, prev_states)
+                acc += _scan_product(C, prev_states, REPLAY_FP32)
             acc *= scale_m[:, None]
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -165,7 +178,7 @@ def _chunk_scan_fwd_kernel(
             cb = tl.where(mask, cb, 0.0)
         cb = cb.to(x_ptr.dtype.element_ty)
         x = tl.load(x_ptrs + k * stride_x_seqlen, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < hdim), other=0.0)
-        acc += tl.dot(cb, x)
+        acc += _scan_product(cb, x, REPLAY_FP32)
 
     offs_out_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_out_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
