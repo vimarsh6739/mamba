@@ -883,7 +883,8 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
             dout = F.linear(dout, outproj_weight.t())
         if d_nonssm > 0:
             dout0, dout = dout.split([d_nonssm, dim], dim=-1)
-            _swiglu_bwd(zx0, dout0, dxy=dzx0, recompute_output=True, out=out0_recompute)
+            _swiglu_bwd(zx0, dout0, dxy=dzx0, recompute_output=recompute_output,
+                        out=out0_recompute if recompute_output else None)
         dout = rearrange(dout, "b s (h p) -> b s h p", p=headdim)
         if rmsnorm_weight is None:
             dz = rearrange(dz, "b l (h p) -> b l h p", h=nheads)
@@ -891,6 +892,10 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
                 dout, x, dt, A, B, C, out, ctx.chunk_size, D=D, z=z, dt_bias=dt_bias, initial_states=initial_states, dfinal_states=dfinal_states, seq_idx=seq_idx, dt_softplus=True, dt_limit=ctx.dt_limit, dx=dx, ddt=ddt_given, dB=dB, dC=dC, dz=dz, recompute_output=recompute_output, state_dtype=ctx.state_dtype
             )
             out_for_linear = rearrange(rest[0], "b s h p -> b s (h p)") if recompute_output else None
+            if recompute_output and d_nonssm > 0:
+                # The projection sees both the SwiGLU and scan columns.
+                out1_recompute.copy_(out_for_linear)
+                out_for_linear = out_recompute
             drmsnorm_weight = None
         else:
             batch = dout.shape[0]
