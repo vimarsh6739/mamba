@@ -6,7 +6,9 @@ from mamba_ssm.ops.triton.layernorm_gated import _layer_norm_bwd, _layer_norm_fw
 
 
 @pytest.mark.parametrize("rms,before", [(False, True), (True, False), (False, False)])
-def test_gated_packed_outputs(rms, before):
+@pytest.mark.parametrize("private", [False, True])
+def test_gated_packed_outputs(rms, before, private, monkeypatch):
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(24)
     x, z = torch.randn(2, 13, 194, device="cuda").unbind()
     x, z = x[:, :192], z[:, :192]
@@ -33,6 +35,10 @@ def test_gated_packed_outputs(rms, before):
         assert grads[-1].data_ptr() == dz.data_ptr() and value.data_ptr() == out.data_ptr()
         assert (dz[:, 192:] == 9).all() and (out[:, 192:] == 9).all()
         torch.testing.assert_close(value, y)
+        if private:
+            for _ in range(3):
+                repeat = _layer_norm_bwd(g, x, w, b, 1e-5, mean, rstd, z, **options)
+                assert all(torch.equal(a, b) for a, b in zip(grads, repeat, strict=True))
         expected = torch.autograd.grad(ref, (a, weight, bias, gate), g.double(), retain_graph=True)
         for got, want in zip(grads, expected, strict=True):
             torch.testing.assert_close(got.double(), want, atol=5e-6, rtol=5e-6)

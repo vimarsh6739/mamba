@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 import vtc
 
+from mamba_ssm.utils.determinism import use_deterministic_mode
+
 from einops import rearrange
 
 
@@ -59,6 +61,7 @@ def _layer_norm_fwd_1pass_kernel(
     HAS_Z: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
+    AFFINE_ROW_STRIDE: tl.constexpr = 0,
 ):
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
@@ -70,9 +73,9 @@ def _layer_norm_fwd_1pass_kernel(
     if not IS_RMS_NORM:
         Mean += group * M
     Rstd += group * M
-    W += group * N
+    W += group * N + row * AFFINE_ROW_STRIDE
     if HAS_BIAS:
-        B += group * N
+        B += group * N + row * AFFINE_ROW_STRIDE
     # Compute mean and variance
     cols = tl.arange(0, BLOCK_N)
     x = tl.load(X + cols, mask=cols < N, other=0.).to(tl.float32)
@@ -179,6 +182,13 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
     # different stride for dz, so commit that destination after the VJP.
     x = x.contiguous()
     dx = torch.zeros_like(x)
+    # Replicate the affine inputs only when a fixed reduction order is
+    # requested. The ordinary backward accumulates across rows directly.
+    private = use_deterministic_mode()
+    if private:
+        weight = weight.repeat(M, 1)
+        if bias is not None:
+            bias = bias.repeat(M, 1)
     dw = torch.zeros_like(weight, dtype=torch.float32)
     db = torch.zeros_like(bias, dtype=torch.float32) if bias is not None else None
     if dz is not None:
@@ -212,7 +222,11 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
             x.stride(0), out.stride(0) if recompute_output else N, z.stride(0) if z is not None else 0,
             M, group_size, eps, BLOCK_N=BLOCK_N, HAS_BIAS=bias is not None, HAS_Z=z is not None,
             NORM_BEFORE_GATE=norm_before_gate, IS_RMS_NORM=is_rms_norm, num_warps=num_warps,
+            AFFINE_ROW_STRIDE=N if private else 0,
         )
+    if private:
+        dw = dw.sum(0)
+        db = db.sum(0) if db is not None else None
     dw = dw.to(weight.dtype)
     if db is not None:
         db = db.to(bias.dtype)
