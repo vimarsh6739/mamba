@@ -8,11 +8,8 @@ carry a ``_varlen`` suffix.
 
 Kernel groups
 -------------
-1. bwd_dadt_cumsum_fused  – Fused reverse-cumsum + forward-exclusive-cumsum that
-                             back-propagates through the per-chunk cumulative-sum
-                             terms ddA_cs and ddA_cs_rev into ddt.
-2. bwd_segsum_dadt        – Accumulates the 2-D inter-token segsum contribution of
-                             dSSdA into ddt, one [C×C] chunk block at a time.
+1–2. bwd_dadt_fused       – Pull back the exponentiated log-decay outputs of
+                             dacs_segsum together using VTC.
 3. bwd_dtrap_ddt          – Back-propagates through the trapezoidal-rule gamma
                              parameterisation to produce ddt and d(trap_presigmoid).
 4. dacs_segsum            – Forward helper: computes the per-chunk prefix sums
@@ -48,173 +45,10 @@ position in the packed tensor; see _build_varlen_chunk_mapping for details.
 import torch
 import triton
 import triton.language as tl
+import vtc
 import math
 from typing import Optional, Tuple
 
-
-
-# ============================================================================
-# Kernel group 1 (dense): fused reverse-cumsum + forward-exclusive-cumsum
-#   bwd_dadt_cumsum_fused_kernel        – dense (fixed-length)
-#   bwd_dadt_cumsum_fused_kernel_varlen – varlen (see bottom of file)
-# ============================================================================
-
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_stages=s, num_warps=w)
-        for s in [1, 2, 3]
-        for w in [4, 8]
-    ],
-    key=["CHUNK_SIZE"],
-    restore_value=["ddt_out_ptr"],
-)
-@triton.jit
-def bwd_dadt_cumsum_fused_kernel(
-    ddA_cs_ptr,         # [B, H, S]
-    ddA_cs_rev_ptr,     # [B, H, S]
-    dA_cs_ptr,          # [B, H, S]
-    dA_cs_rev_ptr,      # [B, H, S]
-    ddt_out_ptr,        # [B, H, S] - output
-    stride_batch,
-    stride_head,
-    stride_seq,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    S: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
-):
-    """Compute ddt contributions from ddA_cs (reverse-cumsum) and ddA_cs_rev
-    (forward-exclusive-cumsum) within each chunk.
-
-    Each program handles one CHUNK_SIZE-length slice of the sequence for one
-    (batch, head) pair.  Grid: (B, H, nchunks).
-
-    dA_cs / dA_cs_rev are the forward cumulative sums of the decay increments
-    used as exponent arguments (clipped to ≤ 0 for numerical stability).
-    ddA_cs / ddA_cs_rev are the upstream gradients w.r.t. those cumsums.
-    """
-    pid_batch = tl.program_id(0)
-    pid_head = tl.program_id(1)
-    pid_chunk = tl.program_id(2)
-
-    chunk_start = pid_chunk * CHUNK_SIZE
-    offs_seq = chunk_start + tl.arange(0, CHUNK_SIZE)
-    mask = offs_seq < S
-
-    base_offset = pid_batch * stride_batch + pid_head * stride_head
-
-    ddA_cs     = tl.load(ddA_cs_ptr     + base_offset + offs_seq * stride_seq, mask=mask, other=0.0)
-    ddA_cs_rev = tl.load(ddA_cs_rev_ptr + base_offset + offs_seq * stride_seq, mask=mask, other=0.0)
-    dA_cs      = tl.load(dA_cs_ptr      + base_offset + offs_seq * stride_seq, mask=mask, other=0.0)
-    dA_cs_rev  = tl.load(dA_cs_rev_ptr  + base_offset + offs_seq * stride_seq, mask=mask, other=0.0)
-
-    # Reverse-cumsum contribution from ddA_cs.
-    scaled_ddA_cs = tl.exp(dA_cs) * ddA_cs
-    ddt_cs = tl.cumsum(scaled_ddA_cs, axis=0, reverse=True)
-
-    # Forward-exclusive-cumsum contribution from ddA_cs_rev.
-    # Compute inclusive cumsum first, then shift right by one position so that
-    # output[i] = sum(scaled_ddA_cs_rev[0 : i])  (exclusive).
-    scaled_ddA_cs_rev = tl.exp(dA_cs_rev) * ddA_cs_rev
-    ddt_cs_rev_inclusive = tl.cumsum(scaled_ddA_cs_rev, axis=0)
-
-    # Roll one to the right:
-    i = tl.arange(0, CHUNK_SIZE)[:, None]          # [N,1]
-    j = tl.arange(0, CHUNK_SIZE)[None, :]          # [1,N]
-    S = (i == j + 1)                      # strictly lower diagonal (one below main)
-    ddt_cs_rev_exclusive = tl.sum(tl.where(S, ddt_cs_rev_inclusive, 0), axis=1)
-
-    ddt_total = ddt_cs + ddt_cs_rev_exclusive
-    tl.store(ddt_out_ptr + base_offset + offs_seq * stride_seq, ddt_total, mask=mask)
-
-
-# ============================================================================
-# Kernel group 2 (dense): 2-D segsum accumulation into ddt
-#   bwd_segsum_dadt_kernel        – dense (fixed-length)
-#   bwd_segsum_dadt_kernel_varlen – varlen (see bottom of file)
-# ============================================================================
-
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_stages=s, num_warps=w)
-        for s in [2, 3]
-        for w in [4, 8]
-    ],
-    key=["CHUNK_SIZE"],
-    restore_value=["ddt_out_ptr"],
-
-)
-@triton.jit
-def bwd_segsum_dadt_kernel(
-    dSSdA_ptr,          # [B, H, nchunks, C, C]
-    SSdA_cs_ptr,          # [B, H, S]
-    ddt_out_ptr,        # [B, H, S] - accumulated output
-    stride_dSSdA_batch,
-    stride_dSSdA_head,
-    stride_dSSdA_chunk,
-    stride_dSSdA_row,
-    stride_dSSdA_col,
-    stride_SSdA_batch,
-    stride_SSdA_head,
-    stride_SSdA_chunk,
-    stride_SSdA_row,
-    stride_SSdA_col,
-    stride_ddt_batch,
-    stride_ddt_head,
-    stride_ddt_seq,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    nchunks: tl.constexpr,
-    C: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
-):
-    """Accumulate the inter-token segsum contribution of dSSdA into ddt.
-
-    For each [C×C] chunk block the operation is:
-        1. Load dSSdA[chunk] (stored transposed as seq_k × seq_q).
-        2. Element-wise multiply by exp(SSdA[chunk]), where SSdA[i,j] =
-           dA_cs[i] - dA_cs[j] is the log-decay from token j to token i.
-        3. Reverse-cumsum along axis 0 (accumulate contributions from later
-           query positions back toward earlier key positions).
-        4. Zero the upper triangle (i ≤ j) so only causal pairs contribute.
-        5. Row-sum and atomically add into ddt_out[chunk_start : chunk_start+C].
-
-    Grid: (B, H, nchunks).
-    """
-    pid_batch = tl.program_id(0)
-    pid_head = tl.program_id(1)
-    pid_chunk = tl.program_id(2)
-
-    chunk_start = pid_chunk * CHUNK_SIZE
-    offs_c = tl.arange(0, CHUNK_SIZE)
-    offs_seq = chunk_start + offs_c
-
-    # dSSdA is stored transposed (seq_k × seq_q), so row/col strides are swapped.
-    dSSdA_offset = dSSdA_ptr + (pid_batch * stride_dSSdA_batch +
-                    pid_head * stride_dSSdA_head +
-                    pid_chunk * stride_dSSdA_chunk)
-    SSdA_offset = SSdA_cs_ptr + (pid_batch * stride_SSdA_batch +
-                    pid_head * stride_SSdA_head +
-                    pid_chunk * stride_SSdA_chunk)
-    ddt_ptrs = ddt_out_ptr + (pid_batch * stride_ddt_batch +
-                    pid_head * stride_ddt_head +
-                    offs_seq * stride_ddt_seq)
-
-    # dSSdA is stored as (seq_k × seq_q); swap row/col strides to transpose on load.
-    dSSdA_block = tl.load(dSSdA_offset + offs_c[:, None]*stride_dSSdA_col + offs_c[None, :]*stride_dSSdA_row)
-    SSdA_block  = tl.load(SSdA_offset  + offs_c[:, None]*stride_SSdA_row  + offs_c[None, :]*stride_SSdA_col)
-
-    dSSdA_block = dSSdA_block * tl.exp(SSdA_block)
-    dSSdA_block = tl.cumsum(dSSdA_block, axis=0, reverse=True)
-
-    offs_i = tl.arange(0, CHUNK_SIZE)[:, None]
-    offs_j = tl.arange(0, CHUNK_SIZE)[None, :]
-    SS_mask = offs_i > offs_j
-    dSSdA = tl.where(SS_mask, dSSdA_block, 0.0)
-
-    ddt_chunk = tl.load(ddt_ptrs)
-    ddt_chunk += tl.sum(dSSdA, axis=1)
-    tl.store(ddt_ptrs, ddt_chunk)
 
 
 # ============================================================================
@@ -357,6 +191,16 @@ def bwd_dtrap_ddt_kernel(
 #   dacs_segsum_kernel_varlen – varlen (this kernel)
 # ============================================================================
 
+@triton.jit
+def _exp_at_saved_log(increment, saved):
+    # The MIMO backward API has the three logs, not the original ADT.
+    # On the non-positive decay domain the sums are linear. Apply the
+    # same scans to a zero input offset: S(ADT + offset) = saved + S(offset).
+    # This is exactly saved at offset zero. Differentiate the consumer exp
+    # here as well, since the incoming seeds are for the exponentials.
+    return tl.exp(vtc.saved_value(increment + saved, saved))
+
+
 @triton.autotune(
     configs=[
         triton.Config({}, num_stages=s, num_warps=w)
@@ -462,6 +306,7 @@ def dacs_segsum_kernel(
     stride_segsum_row, stride_segsum_col,
     SEQLEN: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
+    base_cs=None, base_rev=None, base_seg=None,
 ):
     """Dense (fixed-length) version of dacs_segsum_kernel_varlen.
 
@@ -484,7 +329,6 @@ def dacs_segsum_kernel(
     da_chunk = tl.load(da_ptr + base_da + offs_seq * stride_da_seq, mask=mask, other=0.0)
 
     da_cs = tl.cumsum(da_chunk, axis=0)
-    da_cs = tl.minimum(da_cs, 0.0)
 
     da_cs_rev = tl.cumsum(da_chunk, axis=0, reverse=True)
     # Roll one to the left:
@@ -492,30 +336,73 @@ def dacs_segsum_kernel(
     j = tl.arange(0, CHUNK_SIZE)[None, :]          # [1,N]
     S_mat = (i == j - 1)                      # strictly upper diagonal (one above main)
     da_cs_rev = tl.sum(tl.where(S_mat, da_cs_rev, 0), axis=1)
-    da_cs_rev = tl.minimum(da_cs_rev, 0.0)
 
     base_da_cs = pid_batch * stride_da_cs_batch + pid_head * stride_da_cs_head
     base_da_cs_rev = pid_batch * stride_da_cs_rev_batch + pid_head * stride_da_cs_rev_head
-    tl.store(da_cs_ptr + base_da_cs + offs_seq * stride_da_cs_seq, da_cs, mask=mask)
-    tl.store(da_cs_rev_ptr + base_da_cs_rev + offs_seq * stride_da_cs_rev_seq, da_cs_rev, mask=mask)
+    prefix_index = base_da_cs + offs_seq * stride_da_cs_seq
+    suffix_index = base_da_cs_rev + offs_seq * stride_da_cs_rev_seq
+    if base_cs is None:
+        da_cs = tl.minimum(da_cs, 0.0)
+        da_cs_rev = tl.minimum(da_cs_rev, 0.0)
+    else:
+        da_cs = _exp_at_saved_log(da_cs, tl.load(base_cs + prefix_index, mask, 0.0))
+        da_cs_rev = _exp_at_saved_log(da_cs_rev, tl.load(base_rev + suffix_index, mask, 0.0))
+    tl.store(da_cs_ptr + prefix_index, da_cs, mask=mask)
+    tl.store(da_cs_rev_ptr + suffix_index, da_cs_rev, mask=mask)
 
-    broadcasted_indices = tl.zeros_like(offs)
-    segsum = tl.load(da_ptr + base_da + offs_seq[:, None] * stride_da_seq + broadcasted_indices[None, :])
+    # Reuse the masked load. The old repeated matrix load read beyond a partial tail.
     offs_i = offs[:, None]
     offs_j = offs[None, :]
-    segsum = tl.where(offs_i > offs_j, segsum, 0.0)
+    segsum = tl.where(offs_i > offs_j, da_chunk[:, None], 0.0)
     segsum = tl.cumsum(segsum, axis=0)
-    segsum = tl.minimum(segsum, 0.0)
 
     base_segsum = (pid_batch * stride_segsum_batch +
                    pid_head * stride_segsum_head +
                    pid_chunk * stride_segsum_chunk)
-    tl.store(segsum_ptr + base_segsum + offs_i * stride_segsum_row + offs_j * stride_segsum_col, segsum)
+    seg_index = base_segsum + offs_i * stride_segsum_row + offs_j * stride_segsum_col
+    if base_seg is None:
+        segsum = tl.minimum(segsum, 0.0)
+    else:
+        # MIMO supplies segment cotangents in (key, query) order.
+        segsum = tl.trans(_exp_at_saved_log(segsum, tl.load(base_seg + seg_index)))
+    tl.store(segsum_ptr + seg_index, segsum)
 
 
 # ============================================================================
 # Public wrappers – dense (fixed-length sequences)
 # ============================================================================
+
+_dacs_reverse = vtc.autodiff(dacs_segsum_kernel, fast_math=True, zeroed_grad_args=("da_ptr",))
+
+
+def _dacs_vjp(da, seeds, chunk_size, *, saved=None):
+    """Differentiate raw log outputs, or MIMO's consumer at saved log values."""
+    batch, heads, length = seeds[0].shape
+    chunks = triton.cdiv(length, chunk_size)
+    assert seeds[1].shape == seeds[0].shape
+    assert seeds[2].shape == (batch, heads, chunks, chunk_size, chunk_size)
+    if saved is not None:
+        assert da is None
+        assert all(t.shape == g.shape for t, g in zip(saved, seeds))
+        dtype = torch.float64 if saved[0].dtype == torch.float64 else torch.float32
+        da = torch.zeros_like(seeds[0], dtype=dtype, memory_format=torch.contiguous_format)
+        bases = tuple(vtc.Const(t.to(dtype).contiguous()) for t in saved)
+    else:
+        assert da.shape == seeds[0].shape
+        da = da.contiguous()
+        bases = (None, None, None)
+    dadt = torch.zeros_like(da, dtype=torch.float32)
+    prefix, suffix, segments = (g.contiguous() for g in seeds)
+    with torch.cuda.device(da.device.index):
+        _dacs_reverse[(batch, heads, chunks)](
+            vtc.Duplicated(da, dadt),
+            vtc.DuplicatedNoNeed.from_seed(prefix), vtc.DuplicatedNoNeed.from_seed(suffix),
+            vtc.DuplicatedNoNeed.from_seed(segments),
+            *da.stride(), *prefix.stride(), *suffix.stride(), *segments.stride(),
+            length, chunk_size, *bases,
+        )
+    return dadt
+
 
 def bwd_dadt_fused_triton(
     dSSdA: torch.Tensor,              # [B, H, nchunks, C, C]
@@ -528,8 +415,7 @@ def bwd_dadt_fused_triton(
 ) -> torch.Tensor:
     """Fuse the three ddt backward contributions for fixed-length sequences.
 
-    Runs bwd_dadt_cumsum_fused_kernel (cumsum terms) and bwd_segsum_dadt_kernel
-    (segsum term) back-to-back and returns their sum.  The result must be
+    Differentiates the three exponentiated sums with VTC. The result must be
     multiplied by NEG_LOG2E = -log2(e) ≈ -1.4427 by the caller to obtain the
     final ddt in log2-decay space.
 
@@ -545,32 +431,8 @@ def bwd_dadt_fused_triton(
     assert dSSdA.shape == (B, H, nchunks, chunk_size, chunk_size), \
         f"dSSdA shape mismatch: expected {(B, H, nchunks, chunk_size, chunk_size)}, got {dSSdA.shape}"
 
-    # Initialize output tensor
-    dadt_out = torch.zeros(B, H, S, device=ddA_cs.device, dtype=torch.float32)
+    return _dacs_vjp(None, (ddA_cs, ddA_cs_rev, dSSdA), chunk_size, saved=(dA_cs, dA_cs_rev, SSdA))
 
-    # Kernel 1: Fused ddA_cs and ddA_cs_rev contributions
-    grid1 = (B, H, nchunks)
-    bwd_dadt_cumsum_fused_kernel[grid1](
-        ddA_cs, ddA_cs_rev, dA_cs, dA_cs_rev, dadt_out,
-        ddA_cs.stride(0), ddA_cs.stride(1), ddA_cs.stride(2),
-        B, H, S,
-        CHUNK_SIZE=chunk_size,
-    )
-
-    # Kernel 2: dSSdA segsum contribution
-    grid2 = (B, H, nchunks)
-    bwd_segsum_dadt_kernel[grid2](
-        dSSdA, SSdA, dadt_out,
-        dSSdA.stride(0), dSSdA.stride(1), dSSdA.stride(2),
-        dSSdA.stride(3), dSSdA.stride(4),
-        SSdA.stride(0), SSdA.stride(1), SSdA.stride(2),
-        SSdA.stride(3), SSdA.stride(4),
-        dadt_out.stride(0), dadt_out.stride(1), dadt_out.stride(2),
-        B, H, nchunks, chunk_size,
-        CHUNK_SIZE=chunk_size,
-    )
-
-    return dadt_out
 
 def bwd_dtrap_ddt_triton(
     trap: torch.Tensor,           # [B, H, S]  – trap_presigmoid values
