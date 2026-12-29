@@ -2,10 +2,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mamba_ssm.ops.triton.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_vjp, chunk_scan
+from mamba_ssm.ops.triton.ssd_chunk_scan import (
+    _chunk_scan_fwd,
+    _chunk_scan_vjp,
+    chunk_scan,
+)
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "packed", "mixed", "fp16", "bf16"])
+@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16"])
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
@@ -26,6 +30,9 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     x = rand(t, h, p)
     dt = torch.rand(1, h, 2, c, device="cuda")
     logs = -(0.01 + dt * 0.1).cumsum(-1)
+    if mode == "flat":
+        # The primal's roundoff guard should pass gradients at equality.
+        logs.zero_()
     C, states = rand(t, g, n) * 0.2, rand(2, h, p, n) * 0.2
     if mixed:
         x, C, states = (v.bfloat16() for v in (x, C, states))
