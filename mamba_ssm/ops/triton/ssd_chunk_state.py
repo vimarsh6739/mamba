@@ -20,6 +20,7 @@ from mamba_ssm.utils.determinism import (
     finalize_tile_workspace,
     use_deterministic_mode,
     autotune_configs,
+    tile_bounds, repeat_input, reduce_copies,
 )
 
 
@@ -134,6 +135,7 @@ def _chunk_state_fwd_kernel(
     # Meta-parameters
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
+    PRIVATE: tl.constexpr = False,
 ):
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
@@ -142,6 +144,13 @@ def _chunk_state_fwd_kernel(
     num_pid_n = tl.cdiv(dstate, BLOCK_SIZE_N)
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
+    if PRIVATE:
+        # B is shared by feature tiles, x by state tiles, and both
+        # scalar sequences by every program for this chunk and head.
+        b_ptr += pid_m * batch * stride_b_batch
+        x_ptr += pid_n * batch * stride_x_batch
+        dt_ptr += tl.program_id(0) * batch * stride_dt_batch
+        dA_cumsum_ptr += tl.program_id(0) * batch * stride_dA_cs_batch
     b_ptr += pid_b * stride_b_batch + pid_c * chunk_size * stride_b_seqlen + (pid_h // nheads_ngroups_ratio) * stride_b_head
     x_ptr += pid_b * stride_x_batch + pid_c * chunk_size * stride_x_seqlen + pid_h * stride_x_head
     dt_ptr += pid_b * stride_dt_batch + pid_c * stride_dt_chunk + pid_h * stride_dt_head
@@ -165,14 +174,15 @@ def _chunk_state_fwd_kernel(
         seq_idx_last = tl.load(seq_idx_ptr + (chunk_size_limit - 1) * stride_seq_idx_seqlen)
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    # Index from the base so VTC can widen narrow input gradients to FP32.
     # VTC needs a bounded loop for scratch. Loads still mask the partial last chunk.
     for k in range(0, chunk_size, BLOCK_SIZE_K):
-        x = tl.load(x_ptrs, mask=(offs_m[:, None] < hdim) & (offs_k[None, :] < chunk_size_limit - k), other=0.0)
-        b = tl.load(b_ptrs, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < dstate), other=0.0).to(tl.float32)
-        dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < chunk_size_limit - k, other=0.0).to(tl.float32)
+        x = tl.load(x_ptrs + k * stride_x_seqlen, mask=(offs_m[:, None] < hdim) & (offs_k[None, :] < chunk_size_limit - k), other=0.0)
+        b = tl.load(b_ptrs + k * stride_b_seqlen, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < dstate), other=0.0).to(tl.float32)
+        dA_cs_k = tl.load(dA_cumsum_ptrs + k * stride_dA_cs_csize, mask=offs_k < chunk_size_limit - k, other=0.0).to(tl.float32)
         if HAS_SEQ_IDX:
-            seq_idx_k = tl.load(seq_idx_ptrs, mask=offs_k < chunk_size_limit - k, other=-1)
-        dt_k = tl.load(dt_ptrs, mask=offs_k < chunk_size_limit - k, other=0.0).to(tl.float32)
+            seq_idx_k = tl.load(seq_idx_ptrs + k * stride_seq_idx_seqlen, mask=offs_k < chunk_size_limit - k, other=-1)
+        dt_k = tl.load(dt_ptrs + k * stride_dt_csize, mask=offs_k < chunk_size_limit - k, other=0.0).to(tl.float32)
         if not HAS_SEQ_IDX:
             # scale = tl.exp((dA_cs_last - dA_cs_k)) * dt_k
             scale = tl.exp(tl.minimum((dA_cs_last - dA_cs_k), 0.0)) * dt_k
@@ -182,12 +192,6 @@ def _chunk_state_fwd_kernel(
         b *= scale[:, None]
         b = b.to(x_ptr.dtype.element_ty)
         acc += tl.dot(x, b)
-        x_ptrs += BLOCK_SIZE_K * stride_x_seqlen
-        b_ptrs += BLOCK_SIZE_K * stride_b_seqlen
-        dt_ptrs += BLOCK_SIZE_K * stride_dt_csize
-        dA_cumsum_ptrs += BLOCK_SIZE_K * stride_dA_cs_csize
-        if HAS_SEQ_IDX:
-            seq_idx_ptrs += BLOCK_SIZE_K * stride_seq_idx_seqlen
     states = acc.to(states_ptr.dtype.element_ty)
 
     states_ptr += pid_b * stride_states_batch + pid_c * stride_states_chunk + pid_h * stride_states_head
@@ -776,6 +780,12 @@ def _chunk_state_vjp(B, x, dt, dA_cumsum, dstates, seq_idx=None):
     # Shared groups and independent tiles can contribute to every input.
     # Match element strides and accumulate before narrowing the gradients.
     x, B, dt, dA, seed = (t.contiguous() for t in (x, B, dt, dA_cumsum, dstates))
+    private = use_deterministic_mode()
+    ratio = nheads // ngroups
+    if private:
+        m, n = tile_bounds(_chunk_state_fwd_kernel, headdim, dstate)
+        B, x = repeat_input(B, m, ratio), repeat_input(x, n)
+        dt, dA = repeat_input(dt, m * n), repeat_input(dA, m * n)
     dx, dB, ddt, ddA = (torch.zeros_like(t, dtype=torch.float32) for t in (x, B, dt, dA))
     grid = lambda meta: (triton.cdiv(headdim, meta["BLOCK_SIZE_M"]) *
                          triton.cdiv(dstate, meta["BLOCK_SIZE_N"]), batch * nchunks, nheads)
@@ -783,13 +793,16 @@ def _chunk_state_vjp(B, x, dt, dA_cumsum, dstates, seq_idx=None):
         _chunk_state_reverse[grid](
             vtc.Duplicated(x, dx), vtc.Duplicated(B, dB), vtc.DuplicatedNoNeed.from_seed(seed),
             vtc.Duplicated(dt, ddt), vtc.Duplicated(dA, ddA), vtc.Const(seq_idx),
-            headdim, dstate, chunk_size, batch, seqlen, nheads // ngroups,
+            headdim, dstate, chunk_size, batch, seqlen, 1 if private else ratio,
             *x.stride(), *B.stride(), *seed.stride(),
             dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
             dA.stride(0), dA.stride(2), dA.stride(1), dA.stride(3),
             *(seq_idx.stride() if seq_idx is not None else (0, 0)),
-            HAS_SEQ_IDX=seq_idx is not None,
+            HAS_SEQ_IDX=seq_idx is not None, PRIVATE=private,
         )
+    if private:
+        dB, dx = reduce_copies(dB, m, ratio), reduce_copies(dx, n)
+        ddt, ddA = reduce_copies(ddt, m * n), reduce_copies(ddA, m * n)
     return dB, dx, ddt, ddA
 
 

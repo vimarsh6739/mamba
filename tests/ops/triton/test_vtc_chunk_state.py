@@ -4,13 +4,16 @@ import torch
 from mamba_ssm.ops.triton.ssd_chunk_state import _chunk_state_fwd, _chunk_state_vjp, chunk_state
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_vtc_chunk_state(packed, monkeypatch):
+@pytest.mark.parametrize("packed, mixed", [(False, False), (True, False), (True, True)])
+def test_vtc_chunk_state(packed, mixed, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
     torch.manual_seed(173)
-    t, h, c, d, n = 103, 4, 64, 48, 32
+    t, h, c, d, n = (231, 4, 128, 80, 80) if mixed else (103, 4, 64, 48, 32)
     B = torch.randn(2, t, 2, n, device="cuda") * 0.2
     x = torch.randn(2, t, h, d, device="cuda")
+    if mixed:
+        B, x = B.bfloat16(), x.bfloat16()
     dt = torch.rand(2, h, 2, c, device="cuda")
     decay = -(0.01 + dt * 0.1).cumsum(-1)
     if packed:
@@ -33,7 +36,16 @@ def test_vtc_chunk_state(packed, monkeypatch):
             torch.einsum("bht,bthp,bthn->bhpn", factor, u[:, sl], b[:, sl].repeat_interleave(2, dim=2))
         )
     ref = torch.stack(refs, dim=1)
-    torch.testing.assert_close(out.double(), ref, atol=3e-6, rtol=3e-6)
+
+    def check(actual, reference, atol, rtol):
+        if mixed:
+            error = (actual.double() - reference).abs()
+            assert error.norm() <= 0.015 * reference.norm()
+            assert error.max() <= 0.04 * reference.abs().max()
+        else:
+            torch.testing.assert_close(actual.double(), reference, atol=atol, rtol=rtol)
+
+    check(out, ref, atol=3e-6, rtol=3e-6)
     for g in (torch.randn_like(out), torch.zeros_like(out)):
         seed = g.clone()
         expected = torch.autograd.grad(ref, leaves, g.double(), retain_graph=True)
@@ -42,7 +54,13 @@ def test_vtc_chunk_state(packed, monkeypatch):
             if packed
             else torch.autograd.grad(out, values, g, retain_graph=True)
         )
+        if mixed:
+            for _ in range(3):
+                again = _chunk_state_vjp(*values, g, ids)
+                assert all(torch.equal(u, v) for u, v in zip(grads, again, strict=True))
         for grad, want in zip(grads, expected, strict=True):
-            torch.testing.assert_close(grad.double(), want, atol=2e-5, rtol=5e-6)
+            if mixed:
+                assert grad.dtype == torch.float32
+            check(grad, want, atol=2e-5, rtol=5e-6)
         assert all(torch.equal(v, a) for v, a in zip(values, originals))
         assert torch.equal(seed, g)

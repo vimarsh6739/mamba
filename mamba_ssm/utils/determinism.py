@@ -94,3 +94,29 @@ def finalize_tile_workspace(tensor, deterministic):
     if deterministic:
         tensor = tensor.sum(dim=-1)
     return tensor
+
+
+def tile_bounds(kernel, rows, columns):
+    """Bound the private input copies needed by every candidate before autotuning."""
+    return tuple(
+        triton.cdiv(size, min(cfg.kwargs[key] for cfg in kernel.configs))
+        for size, key in ((rows, "BLOCK_SIZE_M"), (columns, "BLOCK_SIZE_N"))
+    )
+
+
+def repeat_input(tensor, tiles, heads_per_group=1):
+    """Give each program reading a shared input an independent FP32 adjoint."""
+    if heads_per_group != 1:
+        tensor = tensor.repeat_interleave(heads_per_group, dim=2)
+    if tiles != 1:
+        tensor = tensor.repeat(tiles, *([1] * (tensor.ndim - 1)))
+    return tensor
+
+
+def reduce_copies(grad, tiles, heads_per_group=1):
+    """Sum the adjoints of repeat_input in a fixed order, before downcasting."""
+    if tiles != 1:
+        grad = grad.unflatten(0, (tiles, -1)).sum(0)
+    if heads_per_group != 1:
+        grad = grad.unflatten(2, (-1, heads_per_group)).sum(3)
+    return grad
