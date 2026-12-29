@@ -22,6 +22,7 @@ from mamba_ssm.utils.determinism import (
     finalize_tile_workspace,
     use_deterministic_mode,
     autotune_configs,
+    tile_bounds, repeat_input, reduce_copies,
 )
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse('2.2.0')
@@ -76,6 +77,7 @@ def _chunk_scan_fwd_kernel(
     IS_TRITON_22: tl.constexpr,
     AD_CHUNK: tl.constexpr = 0,
     AD_STATE: tl.constexpr = 0,
+    PRIVATE: tl.constexpr = False,
 ):
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
@@ -84,6 +86,18 @@ def _chunk_scan_fwd_kernel(
     num_pid_n = tl.cdiv(hdim, BLOCK_SIZE_N)
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
+    if PRIVATE:
+        # Each input shared across programs gets a distinct copy along
+        # the grid axes that would otherwise contribute to one adjoint.
+        cb_ptr += pid_n * batch * stride_cb_batch
+        C_ptr += pid_n * batch * stride_C_batch
+        x_ptr += pid_m * batch * stride_x_batch
+        prev_states_ptr += pid_m * batch * stride_states_batch
+        dt_ptr += tl.program_id(0) * batch * stride_dt_batch
+        dA_cumsum_ptr += tl.program_id(0) * batch * stride_dA_cs_batch
+        if HAS_D:
+            tile_bc = tl.program_id(0) * tl.num_programs(1) + pid_bc
+            D_ptr += tile_bc * tl.num_programs(2) * stride_D_head
     cb_ptr += pid_b * stride_cb_batch + pid_c * stride_cb_chunk + (pid_h // nheads_ngroups_ratio) * stride_cb_head
     x_ptr += pid_b * stride_x_batch + pid_c * chunk_size * stride_x_seqlen + pid_h * stride_x_head
     dt_ptr += pid_b * stride_dt_batch + pid_c * stride_dt_chunk + pid_h * stride_dt_head
@@ -122,13 +136,11 @@ def _chunk_scan_fwd_kernel(
             acc = tl.dot(C, prev_states) * scale_m[:, None]
         else:
             for k in range(0, AD_STATE if AD_STATE else dstate, BLOCK_SIZE_K):
-                C = tl.load(C_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
+                C = tl.load(C_ptrs + k * stride_C_dstate, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
                 # C = (C * scale_m[:, None]).to(C_ptr.dtype.element_ty)
-                prev_states = tl.load(prev_states_ptrs, mask=(offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim), other=0.0)
+                prev_states = tl.load(prev_states_ptrs + k * stride_states_dstate, mask=(offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim), other=0.0)
                 prev_states = prev_states.to(C_ptr.dtype.element_ty)
                 acc += tl.dot(C, prev_states)
-                C_ptrs += BLOCK_SIZE_K
-                prev_states_ptrs += BLOCK_SIZE_K
             acc *= scale_m[:, None]
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -137,26 +149,23 @@ def _chunk_scan_fwd_kernel(
     dt_ptrs = dt_ptr + offs_k * stride_dt_csize
     dA_cumsum_ptrs = dA_cumsum_ptr + offs_k * stride_dA_cs_csize
     K_MAX = chunk_size_limit if not IS_CAUSAL else min((pid_m + 1) * BLOCK_SIZE_M, chunk_size_limit)
+    # Index from the base so VTC can widen narrow input gradients to FP32.
     # Bound VTC scratch. Tail loads and the causal mask still remove invalid terms.
     for k in range(0, AD_CHUNK if AD_CHUNK else K_MAX, BLOCK_SIZE_K):
-        cb = tl.load(cb_ptrs, mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < chunk_size - k), other=0.0).to(tl.float32)
-        dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
+        cb = tl.load(cb_ptrs + k * stride_cb_csize_k, mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < chunk_size - k), other=0.0).to(tl.float32)
+        dA_cs_k = tl.load(dA_cumsum_ptrs + k * stride_dA_cs_csize, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         # If there's seq_idx, we already set cb[i, j] = 0 for seq_idx[i] != seq_idx[j].
         # So we don't need masking wrt seq_idx here.
         # cb *= tl.exp((dA_cs_m[:, None] - dA_cs_k[None, :]))
         cb *= tl.exp(tl.minimum((dA_cs_m[:, None] - dA_cs_k[None, :]), 0.0))
-        dt_k = tl.load(dt_ptrs, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
+        dt_k = tl.load(dt_ptrs + k * stride_dt_csize, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         cb *= dt_k
         if IS_CAUSAL:
             mask = offs_m[:, None] >= k + offs_k[None, :]
             cb = tl.where(mask, cb, 0.0)
         cb = cb.to(x_ptr.dtype.element_ty)
-        x = tl.load(x_ptrs, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < hdim), other=0.0)
+        x = tl.load(x_ptrs + k * stride_x_seqlen, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < hdim), other=0.0)
         acc += tl.dot(cb, x)
-        cb_ptrs += BLOCK_SIZE_K * stride_cb_csize_k
-        x_ptrs += BLOCK_SIZE_K * stride_x_seqlen
-        dt_ptrs += BLOCK_SIZE_K * stride_dt_csize
-        dA_cumsum_ptrs += BLOCK_SIZE_K * stride_dA_cs_csize
 
     offs_out_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_out_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -1348,6 +1357,15 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
         assert D.shape in ((nheads,), (nheads, headdim))
     if seq_idx is not None:
         assert seq_idx.shape == (batch, seqlen)
+    private = use_deterministic_mode()
+    ratio = nheads // ngroups
+    if private:
+        m, n = tile_bounds(_chunk_scan_fwd_kernel, chunk_size, headdim)
+        cb, C = repeat_input(cb, n, ratio), repeat_input(C, n, ratio)
+        x, states = repeat_input(x, m), repeat_input(states, m)
+        dt, dA_cumsum = repeat_input(dt, m * n), repeat_input(dA_cumsum, m * n)
+        if D is not None:
+            D = repeat_input(D, m * n * batch * nchunks)
     values = tuple(t.contiguous() if t is not None else None
                    for t in (cb, x, dt, dA_cumsum, C, states, D, z))
     cb, x, dt, dA, C, states, D, z = values
@@ -1363,7 +1381,7 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
         _scan_reverse(D is not None, z is not None)[grid](
             acb, ax, az, vtc.DuplicatedNoNeed.from_seed(seed), vtc.Const(out_x),
             adt, ada, vtc.Const(seq_idx), aC, astates, aD,
-            chunk_size, headdim, dstate, batch, seqlen, nheads // ngroups,
+            chunk_size, headdim, dstate, batch, seqlen, 1 if private else ratio,
             *cb.stride(), *x.stride(), *(z.stride() if z is not None else (0, 0, 0, 0)),
             *seed.stride(),
             dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
@@ -1373,7 +1391,15 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
             IS_CAUSAL=True, HAS_D=D is not None, D_HAS_HDIM=D is None or D.dim() == 2,
             HAS_Z=z is not None, HAS_SEQ_IDX=seq_idx is not None,
             BLOCK_SIZE_DSTATE=max(triton.next_power_of_2(dstate), 16),
-            IS_TRITON_22=TRITON_22, AD_CHUNK=chunk_size, AD_STATE=dstate,
+            IS_TRITON_22=TRITON_22, AD_CHUNK=chunk_size, AD_STATE=dstate, PRIVATE=private,
+        )
+    if private:
+        dcb, dx, ddt, dlogs, dC, dstates, dD, dz = grads
+        return (
+            reduce_copies(dcb, n, ratio), reduce_copies(dx, m),
+            reduce_copies(ddt, m * n), reduce_copies(dlogs, m * n),
+            reduce_copies(dC, n, ratio), reduce_copies(dstates, m),
+            reduce_copies(dD, m * n * batch * nchunks) if dD is not None else None, dz,
         )
     return grads
 

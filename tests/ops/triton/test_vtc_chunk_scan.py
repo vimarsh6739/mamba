@@ -5,12 +5,17 @@ import torch.nn.functional as F
 from mamba_ssm.ops.triton.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_vjp, chunk_scan
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "packed"])
+@pytest.mark.parametrize("mode", ["gate", "plain", "packed", "mixed"])
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
     c, h, g, p, n = 64, 4, 2, 32, 32
-    t = 103 if mode == "packed" else 128
+    mixed = mode == "mixed"
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
+    if mixed:
+        c, p = 128, 80
+        mode = "packed"
+    t = 2 * c - 25 if mode == "packed" else 2 * c
 
     def rand(*shape):
         return torch.randn(1, *shape, device="cuda")
@@ -19,6 +24,8 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     dt = torch.rand(1, h, 2, c, device="cuda")
     logs = -(0.01 + dt * 0.1).cumsum(-1)
     C, states = rand(t, g, n) * 0.2, rand(2, h, p, n) * 0.2
+    if mixed:
+        x, C, states = (v.bfloat16() for v in (x, C, states))
     if mode == "packed":
         ids = (torch.arange(t, device="cuda") // 43).int()[None, :]
         cb = rand(2, g, c, c) * 0.1
@@ -59,7 +66,16 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         ref = ref + u * skip[:, None]
     elif mode == "gate":
         ref = (ref + u * extra[0]) * F.silu(extra[1])
-    torch.testing.assert_close(out.double(), ref, atol=6e-6, rtol=5e-6)
+
+    def check(actual, reference, atol, rtol):
+        if mixed:
+            error = (actual.double() - reference).abs()
+            assert error.norm() <= 0.015 * reference.norm()
+            assert error.max() <= 0.04 * reference.abs().max()
+        else:
+            torch.testing.assert_close(actual.double(), reference, atol=atol, rtol=rtol)
+
+    check(out, ref, atol=6e-6, rtol=5e-6)
     for seed in (torch.randn_like(out), torch.zeros_like(out)):
         copy = seed.clone()
         want = torch.autograd.grad(ref, leaves, seed.double(), retain_graph=True)
@@ -67,7 +83,13 @@ def test_vtc_chunk_scan(mode, monkeypatch):
             grads = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids)[:-1]
         else:
             grads = torch.autograd.grad(out, values, seed, retain_graph=True)
+        if mixed:
+            for _ in range(3):
+                again = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids)[:-1]
+                assert all(torch.equal(u, v) for u, v in zip(grads, again, strict=True))
         for actual, expected in zip(grads, want, strict=True):
-            torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=6e-6)
+            if mixed:
+                assert actual.dtype == torch.float32
+            check(actual, expected, atol=2e-5, rtol=6e-6)
         assert torch.equal(seed, copy)
         assert all(torch.equal(v, a) for v, a in zip(values, original))
