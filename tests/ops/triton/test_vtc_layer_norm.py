@@ -35,8 +35,18 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
             p = 0.25 if variant == "dropout" else 0.0
             scale = rand(n).detach() if variant == "scale" else None
             result = layer_norm_fn(
-                x, w, b, res, x1, w1, b1, dropout_p=p, rowscale=scale, prenorm=True,
-                is_rms_norm=rms, return_dropout_mask=bool(p),
+                x,
+                w,
+                b,
+                res,
+                x1,
+                w1,
+                b1,
+                dropout_p=p,
+                rowscale=scale,
+                prenorm=True,
+                is_rms_norm=rms,
+                return_dropout_mask=bool(p),
             )
             if parallel:
                 args.extend([x1, w1, b1])
@@ -67,11 +77,18 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
         else:
             torch.testing.assert_close(y.double(), expected, atol=2e-5, rtol=1e-5)
     initial = [v.detach().clone() for v in args]
-    for zero in (False, True):
-        seeds = [(torch.zeros_like if zero else torch.randn_like)(y) for y in result]
+    # Exercise each consumer independently, including a residual-only loss.
+    all_outputs = tuple(range(len(result)))
+    single = [(i,) for i in all_outputs] if len(result) > 1 else []
+    for live in (all_outputs, *single, ()):
+        seeds = [torch.randn_like(y) if i in live else torch.zeros_like(y) for i, y in enumerate(result)]
         copies = [v.clone() for v in seeds]
         want = torch.autograd.grad(ref, args, [s.double() for s in seeds], retain_graph=True)
-        got = torch.autograd.grad(result, args, seeds, retain_graph=True)
+        if len(live) == 1:
+            i = live[0]
+            got = torch.autograd.grad(result[i], args, seeds[i], retain_graph=True)
+        else:
+            got = torch.autograd.grad(result, args, seeds, retain_graph=True)
         if private:
             for _ in range(3):
                 again = torch.autograd.grad(result, args, seeds, retain_graph=True)
