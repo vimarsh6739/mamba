@@ -1,0 +1,73 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from mamba_ssm.ops.triton.ssd_chunk_scan import _chunk_scan_fwd, _chunk_scan_vjp, chunk_scan
+
+
+@pytest.mark.parametrize("mode", ["gate", "plain", "packed"])
+def test_vtc_chunk_scan(mode, monkeypatch):
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    torch.manual_seed(941)
+    c, h, g, p, n = 64, 4, 2, 32, 32
+    t = 103 if mode == "packed" else 128
+
+    def rand(*shape):
+        return torch.randn(1, *shape, device="cuda")
+
+    x = rand(t, h, p)
+    dt = torch.rand(1, h, 2, c, device="cuda")
+    logs = -(0.01 + dt * 0.1).cumsum(-1)
+    C, states = rand(t, g, n) * 0.2, rand(2, h, p, n) * 0.2
+    if mode == "packed":
+        ids = (torch.arange(t, device="cuda") // 43).int()[None, :]
+        cb = rand(2, g, c, c) * 0.1
+        D = torch.randn(h, device="cuda")
+        values = [cb, x, dt, logs, C, states, D]
+        out, _ = _chunk_scan_fwd(*values, seq_idx=ids)
+    else:
+        B = rand(t, g, n) * 0.2
+        values = [B, C, x, dt, logs, states]
+        if mode == "gate":
+            values += [torch.randn(h, p, device="cuda"), rand(t, h, p)]
+        out = chunk_scan(*(v.requires_grad_() for v in values))
+    original = [v.clone() for v in values]
+    leaves = [v.detach().double().requires_grad_() for v in values]
+    if mode == "packed":
+        matrix, u, steps, decay, q, prev, skip = leaves
+    else:
+        key, q, u, steps, decay, prev, *extra = leaves
+    outputs = []
+    for k in range(2):
+        sl = slice(k * c, min(t, (k + 1) * c))
+        length = sl.stop - sl.start
+        r = q[:, sl].repeat_interleave(2, dim=2)
+        a = decay[:, :, k, :length]
+        carry = a.exp()
+        if mode == "packed":
+            product = matrix[:, k, :, :length, :length].repeat_interleave(2, dim=1)
+            carry = carry * (ids[:, None, sl] == (ids[:, None, sl.start - 1 : sl.start] if k else 0))
+        else:
+            product = torch.einsum("bihn,bjhn->bhij", r, key[:, sl].repeat_interleave(2, dim=2))
+        scores = (product * (a.unsqueeze(-1) - a.unsqueeze(-2)).exp()).tril()
+        outputs.append(
+            torch.einsum("bhij,bhj,bjhp->bihp", scores, steps[:, :, k, :length], u[:, sl])
+            + torch.einsum("bhi,bihn,bhpn->bihp", carry, r, prev[:, k])
+        )
+    ref = torch.cat(outputs, 1)
+    if mode == "packed":
+        ref = ref + u * skip[:, None]
+    elif mode == "gate":
+        ref = (ref + u * extra[0]) * F.silu(extra[1])
+    torch.testing.assert_close(out.double(), ref, atol=6e-6, rtol=5e-6)
+    for seed in (torch.randn_like(out), torch.zeros_like(out)):
+        copy = seed.clone()
+        want = torch.autograd.grad(ref, leaves, seed.double(), retain_graph=True)
+        if mode == "packed":
+            grads = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids)[:-1]
+        else:
+            grads = torch.autograd.grad(out, values, seed, retain_graph=True)
+        for actual, expected in zip(grads, want, strict=True):
+            torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=6e-6)
+        assert torch.equal(seed, copy)
+        assert all(torch.equal(v, a) for v, a in zip(values, original))

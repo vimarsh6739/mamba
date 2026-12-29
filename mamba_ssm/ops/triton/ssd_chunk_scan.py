@@ -4,6 +4,7 @@
 """
 
 import math
+from functools import lru_cache
 from packaging import version
 
 import torch
@@ -11,10 +12,11 @@ import torch.nn.functional as F
 
 import triton
 import triton.language as tl
+import vtc
 
 from einops import rearrange, repeat
 
-from mamba_ssm.ops.triton.ssd_bmm import _bmm_chunk_fwd, _bmm_chunk_bwd
+from mamba_ssm.ops.triton.ssd_bmm import _bmm_chunk_fwd, _bmm_chunk_vjp
 from mamba_ssm.utils.determinism import (
     alloc_tile_workspace,
     finalize_tile_workspace,
@@ -72,6 +74,8 @@ def _chunk_scan_fwd_kernel(
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
     IS_TRITON_22: tl.constexpr,
+    AD_CHUNK: tl.constexpr = 0,
+    AD_STATE: tl.constexpr = 0,
 ):
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
@@ -117,7 +121,7 @@ def _chunk_scan_fwd_kernel(
             prev_states = prev_states.to(C_ptr.dtype.element_ty)
             acc = tl.dot(C, prev_states) * scale_m[:, None]
         else:
-            for k in range(0, dstate, BLOCK_SIZE_K):
+            for k in range(0, AD_STATE if AD_STATE else dstate, BLOCK_SIZE_K):
                 C = tl.load(C_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
                 # C = (C * scale_m[:, None]).to(C_ptr.dtype.element_ty)
                 prev_states = tl.load(prev_states_ptrs, mask=(offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim), other=0.0)
@@ -133,7 +137,8 @@ def _chunk_scan_fwd_kernel(
     dt_ptrs = dt_ptr + offs_k * stride_dt_csize
     dA_cumsum_ptrs = dA_cumsum_ptr + offs_k * stride_dA_cs_csize
     K_MAX = chunk_size_limit if not IS_CAUSAL else min((pid_m + 1) * BLOCK_SIZE_M, chunk_size_limit)
-    for k in range(0, K_MAX, BLOCK_SIZE_K):
+    # Bound VTC scratch. Tail loads and the causal mask still remove invalid terms.
+    for k in range(0, AD_CHUNK if AD_CHUNK else K_MAX, BLOCK_SIZE_K):
         cb = tl.load(cb_ptrs, mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < chunk_size - k), other=0.0).to(tl.float32)
         dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         # If there's seq_idx, we already set cb[i, j] = 0 for seq_idx[i] != seq_idx[j].
@@ -168,7 +173,13 @@ def _chunk_scan_fwd_kernel(
     if HAS_Z:
         out_x_ptr += pid_b * stride_out_batch + pid_c * chunk_size * stride_out_seqlen + pid_h * stride_out_head
         out_x_ptrs = out_x_ptr + (stride_out_seqlen * offs_out_m[:, None] + offs_out_n[None, :])
-        tl.store(out_x_ptrs, acc, mask=(offs_out_m[:, None] < chunk_size_limit) & (offs_out_n[None, :] < hdim))
+        valid = (offs_out_m[:, None] < chunk_size_limit) & (offs_out_n[None, :] < hdim)
+        if AD_CHUNK:
+            # Only the full-precision saved output is interchangeable with acc.
+            if out_x_ptr.dtype.element_ty == tl.float32:
+                acc = vtc.saved_value(acc, tl.load(out_x_ptrs, mask=valid, other=0.0))
+        else:
+            tl.store(out_x_ptrs, acc, mask=valid)
 
         z_ptr += pid_b * stride_z_batch + pid_c * chunk_size * stride_z_seqlen + pid_h * stride_z_head
         z_ptrs = z_ptr + (stride_z_seqlen * offs_out_m[:, None] + stride_z_hdim * offs_out_n[None, :])
@@ -1308,6 +1319,65 @@ def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=Non
     return out, out_x
 
 
+@lru_cache(None)
+def _scan_reverse(has_d, has_z):
+    names = ("cb_ptr", "x_ptr", "dt_ptr", "dA_cumsum_ptr", "C_ptr", "prev_states_ptr")
+    if has_d:
+        names += ("D_ptr",)
+    if has_z:
+        names += ("z_ptr",)
+    return vtc.autodiff(
+        _chunk_scan_fwd_kernel, fast_math=True, zeroed_grad_args=names,
+    )
+
+
+def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_idx=None, out_x=None):
+    """VJP of the scan alone. The caller handles the separate CB product."""
+    batch, seqlen, nheads, headdim = x.shape
+    _, _, nchunks, chunk_size = dt.shape
+    _, _, ngroups, dstate = C.shape
+    assert nheads % ngroups == 0 and dout.shape == x.shape
+    assert C.shape == (batch, seqlen, ngroups, dstate)
+    assert cb.shape == (batch, nchunks, ngroups, chunk_size, chunk_size)
+    assert dt.shape == dA_cumsum.shape == (batch, nheads, nchunks, chunk_size)
+    assert states.shape == (batch, nchunks, nheads, headdim, dstate)
+    if z is not None:
+        assert z.shape == out_x.shape == x.shape
+        out_x = out_x.contiguous()
+    if D is not None:
+        assert D.shape in ((nheads,), (nheads, headdim))
+    if seq_idx is not None:
+        assert seq_idx.shape == (batch, seqlen)
+    values = tuple(t.contiguous() if t is not None else None
+                   for t in (cb, x, dt, dA_cumsum, C, states, D, z))
+    cb, x, dt, dA, C, states, D, z = values
+    grads = tuple(torch.zeros_like(t, dtype=torch.float32) if t is not None else None
+                  for t in values)
+    acb, ax, adt, ada, aC, astates, aD, az = (
+        vtc.Duplicated(t, g) if t is not None else None for t, g in zip(values, grads)
+    )
+    seed = dout.contiguous()
+    grid = lambda meta: (triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"]) *
+                         triton.cdiv(headdim, meta["BLOCK_SIZE_N"]), batch * nchunks, nheads)
+    with torch.cuda.device(x.device.index):
+        _scan_reverse(D is not None, z is not None)[grid](
+            acb, ax, az, vtc.DuplicatedNoNeed.from_seed(seed), vtc.Const(out_x),
+            adt, ada, vtc.Const(seq_idx), aC, astates, aD,
+            chunk_size, headdim, dstate, batch, seqlen, nheads // ngroups,
+            *cb.stride(), *x.stride(), *(z.stride() if z is not None else (0, 0, 0, 0)),
+            *seed.stride(),
+            dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
+            dA.stride(0), dA.stride(2), dA.stride(1), dA.stride(3),
+            *(seq_idx.stride() if seq_idx is not None else (0, 0)),
+            *C.stride(), *states.stride(), D.stride(0) if D is not None else 0,
+            IS_CAUSAL=True, HAS_D=D is not None, D_HAS_HDIM=D is None or D.dim() == 2,
+            HAS_Z=z is not None, HAS_SEQ_IDX=seq_idx is not None,
+            BLOCK_SIZE_DSTATE=max(triton.next_power_of_2(dstate), 16),
+            IS_TRITON_22=TRITON_22, AD_CHUNK=chunk_size, AD_STATE=dstate,
+        )
+    return grads
+
+
 def _chunk_scan_fwd_wip(cb, x, dt, dA_cumsum, C, B, states, D=None, z=None, seq_idx=None):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -1796,33 +1866,13 @@ class ChunkScanFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout):
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
         out, B, C, CB, x, dt, dA_cumsum, prev_states, D, z = ctx.saved_tensors
-        batch, seqlen, nheads, headdim = x.shape
-        _, _, nchunks, chunk_size = dt.shape
-        _, _, ngroups, dstate = B.shape
-        assert dout.shape == (batch, seqlen, nheads, headdim)
-        if z is not None:
-            dz, dout, dD, ddA_cumsum = _chunk_scan_bwd_dz(x, z, out, dout, chunk_size=chunk_size, D=D)
-        else:
-            dz = None
-        dprev_states = _chunk_scan_bwd_dstates(C, dA_cumsum, dout, dtype=prev_states.dtype)
-        dC = _chunk_scan_bwd_dC(prev_states, dA_cumsum, dout, ngroups=ngroups)
-        dC = dC.to(C.dtype)
-        dCB = _chunk_scan_bwd_dcb(x, dt, dA_cumsum, dout, ngroups=ngroups)
-        dCB = dCB.to(CB.dtype)
-        dB = _bmm_chunk_bwd(C, dCB)
-        dC = _bmm_chunk_bwd(B, rearrange(dCB, "... l s -> ... s l"), residual=dC)
-        dx, ddt = _chunk_scan_bwd_dx(CB, x, dt, dA_cumsum, dout, D=D)
-        # Formula for ddA_cumsum, assuming out is the output of the forward pass before adding x * D.
-        # ddA_cumsum = torch.einsum("bclhp,bclhp->bhcl", out.float(), dout.float()) - ddt * dt
-        if z is not None:
-            ddA_cumsum -= ddt * dt
-        else: # If z is not None, we already calculated ddA_cumsum and dD when computing dz
-            ddA_cumsum, dD = _chunk_scan_bwd_ddAcs_unstable(x, dt, out, dout, ddt, D=D)
-        ddA_cumsum = ddA_cumsum.to(dA_cumsum.dtype)
-        return dB, dC, dx, ddt, ddA_cumsum, dprev_states, dD, dz
+        dCB, dx, ddt, ddA, dC, dprev, dD, dz = _chunk_scan_vjp(
+            CB, x, dt, dA_cumsum, C, prev_states, dout, D=D, z=z,
+            out_x=out if z is not None else None,
+        )
+        dC_product, dB = _bmm_chunk_vjp(C, B, dCB.to(CB.dtype))
+        return dB, dC + dC_product, dx, ddt, ddA, dprev, dD, dz
 
 
 def chunk_scan(B, C, x, dt, dA_cumsum, prev_states, D=None, z=None):
