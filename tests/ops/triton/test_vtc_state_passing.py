@@ -1,18 +1,27 @@
 import pytest
 import torch
 
-from mamba_ssm.ops.triton.ssd_state_passing import _state_passing_fwd, _state_passing_vjp, state_passing
+from mamba_ssm.ops.triton.ssd_state_passing import (
+    _state_passing_fwd,
+    _state_passing_vjp,
+    state_passing,
+)
 
 
-@pytest.mark.parametrize("initial,packed,private", [
-    (True, False, False), (False, False, False), (True, True, False), (True, False, True),
-])
+@pytest.mark.parametrize(
+    "initial,packed,private",
+    [
+        (True, False, False),
+        (False, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
 def test_state_passing(initial, packed, private, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(39)
     b, n, h, d = 2, 5, 3, 4099 if private else 129
-    values = [torch.randn(b, n, h, d, device="cuda"),
-              -torch.rand(b, h, n, 3, device="cuda")[..., 1]]
+    values = [torch.randn(b, n, h, d, device="cuda"), -torch.rand(b, h, n, 3, device="cuda")[..., 1]]
     if initial:
         values.append(torch.randn(b, h, d, device="cuda"))
     for x in values:
@@ -40,12 +49,17 @@ def test_state_passing(initial, packed, private, monkeypatch):
     ref = (torch.stack(history, 1), prev)
     for got, want in zip(result, ref):
         torch.testing.assert_close(got.double(), want, rtol=2e-6, atol=2e-6)
-    for zero in (False, True):
-        seeds = [(torch.zeros_like if zero else torch.randn_like)(v) for v in result]
+    for live in ((0, 1), (0,), (1,), ()):
+        seeds = [torch.randn_like(v) if i in live else torch.zeros_like(v) for i, v in enumerate(result)]
         before = [v.clone() for v in seeds]
         want = torch.autograd.grad(ref, inputs, [g.double() for g in seeds], retain_graph=True)
         if packed:
-            got = _state_passing_vjp(states, log_decay, *seeds, init[0], cu, 16)
+            final_seed = seeds[1] if 1 in live else None
+            got = _state_passing_vjp(states, log_decay, seeds[0], final_seed, init[0], cu, 16)
+        elif len(live) == 1:
+            # Consumers often discard the history or the terminal state.
+            i = live[0]
+            got = torch.autograd.grad(result[i], values, seeds[i], retain_graph=True)
         else:
             got = torch.autograd.grad(result, values, seeds, retain_graph=True)
         if private:
