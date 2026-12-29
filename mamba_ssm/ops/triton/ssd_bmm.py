@@ -5,18 +5,12 @@
 
 import math
 import torch
-import torch.nn.functional as F
 
 import triton
 import triton.language as tl
-
-from einops import rearrange, repeat
+import vtc
 
 from mamba_ssm.utils.determinism import autotune_configs
-
-
-def init_to_zero(names):
-    return lambda nargs: [nargs[name].zero_() for name in names if nargs[name] is not None]
 
 
 @triton.autotune(
@@ -93,73 +87,13 @@ def _bmm_chunk_fwd_kernel(
     tl.store(out_ptrs, out, mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size))
 
 
-@triton.autotune(
-    configs=autotune_configs([
-        triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_CS': 64}, num_stages=3, num_warps=8),
-        triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_CS': 32}, num_stages=4, num_warps=4),
-        triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_CS': 32}, num_stages=4, num_warps=4),
-        triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_CS': 32}, num_stages=4, num_warps=4),
-        triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_CS': 32}, num_stages=4, num_warps=4),
-        triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 32, 'BLOCK_SIZE_CS': 32}, num_stages=4, num_warps=4),
-        triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 32, 'BLOCK_SIZE_CS': 32}, num_stages=5, num_warps=2),
-        triton.Config({'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_CS': 32}, num_stages=5, num_warps=2),
-        triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_CS': 32}, num_stages=4, num_warps=2),
-    ]),
-    key=['chunk_size', 'K'],
+_bmm_reverse = vtc.autodiff(
+    _bmm_chunk_fwd_kernel, fast_math=True, zeroed_grad_args=("a_ptr", "b_ptr"),
 )
-@triton.jit
-def _bmm_chunk_bwd_kernel(
-    # Pointers to matrices
-    a_ptr, dout_ptr, db_ptr, res_ptr,
-    # Matrix dimensions
-    seqlen, chunk_size, K, ngroups,
-    stride_a_batch, stride_a_seqlen, stride_a_head, stride_ak,
-    stride_dout_batch, stride_dout_chunk, stride_dout_head, stride_dout_csize_m, stride_dout_csize_n,
-    stride_db_batch, stride_db_seqlen, stride_db_head, stride_db_k,
-    stride_res_batch, stride_res_seqlen, stride_res_head, stride_res_k,
-    # Meta-parameters
-    dot_dtype: tl.constexpr,
-    HAS_RESIDUAL: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_CS: tl.constexpr,
-):
-    pid_b = tl.program_id(axis=1)
-    pid_ch = tl.program_id(axis=2)
-    pid_c = pid_ch // ngroups
-    pid_h = pid_ch - pid_c * ngroups
-    num_pid_n = tl.cdiv(K, BLOCK_SIZE_N)
-    pid_m = tl.program_id(axis=0) // num_pid_n
-    pid_n = tl.program_id(axis=0) % num_pid_n
-
-    a_ptr += pid_b * stride_a_batch + pid_c * chunk_size * stride_a_seqlen + pid_h * stride_a_head
-    dout_ptr += pid_b * stride_dout_batch + pid_c * stride_dout_chunk + pid_h * stride_dout_head
-
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    offs_cs = tl.arange(0, BLOCK_SIZE_CS)
-    dout_ptrs = dout_ptr + (offs_m[:, None] * stride_dout_csize_n + offs_cs[None, :] * stride_dout_csize_m)
-    a_ptrs = a_ptr + (offs_cs[:, None] * stride_a_seqlen + offs_n[None, :] * stride_ak)
-    chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
-
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for cs in range(0, tl.cdiv(chunk_size_limit, BLOCK_SIZE_CS)):
-        dout = tl.load(dout_ptrs, mask=(offs_m[:, None] < chunk_size) & (offs_cs[None, :] < chunk_size_limit - cs * BLOCK_SIZE_CS), other=0.0).to(dot_dtype)
-        a = tl.load(a_ptrs, mask=(offs_cs[:, None] < chunk_size_limit - cs * BLOCK_SIZE_CS) & (offs_n[None, :] < K), other=0.0).to(dot_dtype)
-        acc += tl.dot(dout, a)
-        dout_ptrs += BLOCK_SIZE_CS * stride_dout_csize_m
-        a_ptrs += BLOCK_SIZE_CS * stride_a_seqlen
-
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    if HAS_RESIDUAL:
-        res_ptr += pid_b * stride_res_batch + pid_c * chunk_size * stride_res_seqlen + pid_h * stride_res_head
-        res_ptrs = res_ptr + (offs_m[:, None] * stride_res_seqlen + offs_n[None, :] * stride_res_k)
-        res = tl.load(res_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_n[None, :] < K)).to(tl.float32)
-        acc += res
-    db = acc.to(db_ptr.dtype.element_ty)
-
-    db_ptr += pid_b * stride_db_batch + pid_c * chunk_size * stride_db_seqlen + pid_h * stride_db_head
-    db_ptrs = db_ptr + (offs_m[:, None] * stride_db_seqlen + offs_n[None, :] * stride_db_k)
-    tl.store(db_ptrs, db, mask=(offs_m[:, None] < chunk_size_limit) & (offs_n[None, :] < K))
+_bmm_reverse_b = vtc.autodiff(
+    _bmm_chunk_fwd_kernel, fast_math=True, zeroed_grad_args=("b_ptr",),
+)
+_bmm_accumulate_b = vtc.autodiff(_bmm_chunk_fwd_kernel, fast_math=True)
 
 
 def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=None):
@@ -222,43 +156,55 @@ def _bmm_chunk_bwd(a, dout, residual=None, out=None):
     If there was seq_idx in the fwd pass, then dout[i, j] for seq_idx[i] != seq_idx[j] should already be
     zeroed out before calling this function.
     """
-    # Check constraints.
-    has_groups = a.dim() == 4
-    if not has_groups:
-        batch, seqlen, k = a.shape
-    else:
-        batch, seqlen, ngroups, k = a.shape
-    nchunks, chunk_size = dout.shape[1], dout.shape[-1]
-    if a.stride(-1) != 1 and a.stride(-2) != 1:
-        a = a.contiguous()
-    if dout.stride(-1) != 1 and dout.stride(-2) != 1:
-        dout = dout.contiguous()
-    if residual is not None:
-        assert residual.shape == (batch, seqlen, k) if not has_groups else (batch, seqlen, ngroups, k)
-        if residual.stride(-1) != 1 and residual.stride(1) != 1:
-            residual = residual.contiguous()
-    # Allocates output.
+    # SSD calls once per factor, with the other factor as its only input.
+    # The product is linear in b, so its VJP is independent of b's value.
+    # Keep its stand-in disjoint from a so VTC can reload a in reverse.
+    _, db = _bmm_chunk_vjp(a, torch.zeros_like(a), dout, only_b=True, residual=residual)
     if out is not None:
-        assert out.shape == a.shape
-        assert out.stride(-1) == 1 or out.stride(1) == 1
+        assert out.shape == a.shape and (out.stride(-1) == 1 or out.stride(1) == 1)
+        return out.copy_(db)
+    return db.to(a.dtype)
+
+
+def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, residual=None):
+    """Differentiate the original chunk product for one or both factors."""
+    assert a.shape == b.shape and a.ndim in (3, 4)
+    batch, seqlen, *groups, k = a.shape
+    ngroups = groups[0] if groups else 1
+    nchunks, chunk_size = dout.shape[1], dout.shape[-1]
+    assert nchunks == math.ceil(seqlen / chunk_size)
+    assert dout.shape == (batch, nchunks, *groups, chunk_size, chunk_size)
+    if seq_idx is not None:
+        assert seq_idx.shape == (batch, seqlen)
+    a, b, dout = a.contiguous(), b.contiguous(), dout.contiguous()
+    # A and B can be different contiguous views in one packed allocation.
+    if a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr():
+        b = b.clone()
+    da = None if only_b else torch.zeros_like(a, dtype=torch.float32)
+    if residual is None:
+        db = torch.zeros_like(b, dtype=torch.float32)
+        reverse = _bmm_reverse_b if only_b else _bmm_reverse
     else:
-        out = torch.empty_like(a)
-    dot_dtype = (tl.bfloat16 if a.dtype == torch.bfloat16 or dout.dtype == torch.bfloat16 else
-                 (tl.float16 if a.dtype == torch.float16 or dout.dtype == torch.float16 else tl.float32))
-    grid = lambda META: (triton.cdiv(chunk_size, META['BLOCK_SIZE_M']) * triton.cdiv(k, META['BLOCK_SIZE_N']), batch,
-                    nchunks if not has_groups else nchunks * ngroups)
-    residual_strides = ((residual.stride(0), residual.stride(1), 0 if not has_groups else residual.stride(2),
-                         residual.stride(-1))
-                        if residual is not None else (0, 0, 0, 0))
+        assert only_b and residual.shape == b.shape
+        db = torch.empty_like(b, dtype=torch.float32).copy_(residual)
+        reverse = _bmm_accumulate_b
+    types = (a.dtype, dout.dtype if only_b else b.dtype)
+    dot_dtype = (tl.bfloat16 if torch.bfloat16 in types else
+                 (tl.float16 if torch.float16 in types else tl.float32))
+    grid = lambda meta: (triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"]) *
+                         triton.cdiv(chunk_size, meta["BLOCK_SIZE_N"]), batch, nchunks * ngroups)
     with torch.cuda.device(a.device.index):
-        _bmm_chunk_bwd_kernel[grid](
-            a, dout, out, residual,
-            seqlen, chunk_size, k, ngroups if has_groups else 1,
-            a.stride(0), a.stride(1), 0 if not has_groups else a.stride(2), a.stride(-1),
-            dout.stride(0), dout.stride(1), 0 if not has_groups else dout.stride(2), dout.stride(-2), dout.stride(-1),
-            out.stride(0), out.stride(1), 0 if not has_groups else out.stride(2), out.stride(-1),
-            residual_strides[0], residual_strides[1], residual_strides[2], residual_strides[3],
-            dot_dtype,
-            HAS_RESIDUAL=residual is not None,
+        reverse[grid](
+            vtc.Const(a) if only_b else vtc.Duplicated(a, da), vtc.Duplicated(b, db),
+            vtc.DuplicatedNoNeed.from_seed(dout), vtc.Const(seq_idx),
+            seqlen, chunk_size, k, ngroups,
+            a.stride(0), a.stride(1), a.stride(2) if groups else 0, a.stride(-1),
+            b.stride(0), b.stride(1), b.stride(2) if groups else 0, b.stride(-1),
+            dout.stride(0), dout.stride(1), dout.stride(2) if groups else 0,
+            dout.stride(-2), dout.stride(-1),
+            *(seq_idx.stride() if seq_idx is not None else (0, 0)),
+            causal, dot_dtype, HAS_SEQ_IDX=seq_idx is not None,
         )
-    return out
+    if only_b:
+        return None, db
+    return da.to(a.dtype), db.to(b.dtype)

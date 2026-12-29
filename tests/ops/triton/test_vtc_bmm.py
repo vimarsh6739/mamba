@@ -1,0 +1,45 @@
+import pytest
+import torch
+from torch.nn import functional as F
+
+from mamba_ssm.ops.triton.ssd_bmm import _bmm_chunk_bwd, _bmm_chunk_fwd, _bmm_chunk_vjp
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_bmm_chunk(grouped, monkeypatch):
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    torch.manual_seed(313)
+    c, t, d = 64, 103, 48
+    shape = (2, t, 2, d) if grouped else (2, t, d)
+    a, b = torch.randn(2, *shape, device="cuda").unbind()
+    seq = (torch.arange(t, device="cuda") // 25).int().expand(2, -1).contiguous() if grouped else None
+    result = _bmm_chunk_fwd(a, b, c, seq_idx=seq)
+    ra, rb = [v.double().requires_grad_() for v in (a, b)]
+
+    def chunks(v):
+        v = F.pad(v.reshape(2, t, -1, d), (0, 0, 0, 0, 0, 2 * c - t))
+        return v.reshape(2, 2, c, -1, d).transpose(2, 3)
+
+    ref = (chunks(ra) @ chunks(rb).transpose(-1, -2)).reshape_as(result)
+    if grouped:
+        ids = F.pad(seq, (0, 2 * c - t), value=-1).reshape(2, 2, 1, c)
+        mask = ids.unsqueeze(-1) == ids.unsqueeze(-2)
+        ref = ref * mask
+    torch.testing.assert_close(result.double(), ref, atol=8e-6, rtol=3e-6)
+    for seed in (torch.randn_like(result), torch.zeros_like(result)):
+        original = [v.clone() for v in (a, b, seed)]
+        expected = torch.autograd.grad(ref, (ra, rb), seed.double(), retain_graph=True)
+        da, db = _bmm_chunk_vjp(a, b, seed, seq)
+        for got, want in zip((da, db), expected):
+            torch.testing.assert_close(got.double(), want, atol=1e-5, rtol=3e-6)
+        g = seed * mask if grouped else seed
+        one = _bmm_chunk_bwd(a, g)
+        torch.testing.assert_close(one.double(), expected[1], atol=1e-5, rtol=3e-6)
+        residual = torch.randn_like(a)
+        prior = residual.clone()
+        out = a.new_full((*shape[:-1], d + 3), 99)
+        grad = _bmm_chunk_bwd(b, g.transpose(-1, -2), residual, out[..., :d])
+        assert grad.data_ptr() == out.data_ptr() and (out[..., d:] == 99).all()
+        torch.testing.assert_close(grad.double(), expected[0] + prior.double(), atol=1e-5, rtol=3e-6)
+        assert torch.equal(residual, prior)
+        assert all(torch.equal(x, y) for x, y in zip((a, b, seed), original))
