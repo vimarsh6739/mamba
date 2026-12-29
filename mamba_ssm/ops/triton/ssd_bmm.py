@@ -172,7 +172,8 @@ def _bmm_chunk_bwd(a, dout, residual=None, out=None):
     return db.to(a.dtype)
 
 
-def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, residual=None):
+def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, residual=None,
+                   grads_in_fp32=False):
     """Differentiate the original chunk product for one or both factors."""
     assert a.shape == b.shape and a.ndim in (3, 4)
     batch, seqlen, *groups, k = a.shape
@@ -223,4 +224,6 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
             da = reduce_copies(da, n)
     if only_b:
         return None, db
+    if grads_in_fp32:
+        return da, db
     return da.to(a.dtype), db.to(b.dtype)

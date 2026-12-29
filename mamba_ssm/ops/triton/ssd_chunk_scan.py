@@ -1340,7 +1340,7 @@ def _scan_reverse(has_d, has_z):
     )
 
 
-def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_idx=None, out_x=None):
+def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_idx=None, out_x=None, recompute=None):
     """VJP of the scan alone. The caller handles the separate CB product."""
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -1375,11 +1375,18 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
         vtc.Duplicated(t, g) if t is not None else None for t, g in zip(values, grads)
     )
     seed = dout.contiguous()
+    if recompute is None:
+        result = vtc.DuplicatedNoNeed.from_seed(seed)
+    else:
+        assert recompute.shape == seed.shape and recompute.is_contiguous()
+        # Combined reverse can also supply the output projection's input.
+        # Its normal Duplicated output consumes its seed, so give it a copy.
+        result = vtc.Duplicated(recompute, seed.clone())
     grid = lambda meta: (triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"]) *
                          triton.cdiv(headdim, meta["BLOCK_SIZE_N"]), batch * nchunks, nheads)
     with torch.cuda.device(x.device.index):
         _scan_reverse(D is not None, z is not None)[grid](
-            acb, ax, az, vtc.DuplicatedNoNeed.from_seed(seed), vtc.Const(out_x),
+            acb, ax, az, result, vtc.Const(out_x),
             adt, ada, vtc.Const(seq_idx), aC, astates, aD,
             chunk_size, headdim, dstate, batch, seqlen, 1 if private else ratio,
             *cb.stride(), *x.stride(), *(z.stride() if z is not None else (0, 0, 0, 0)),
