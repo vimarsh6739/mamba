@@ -13,8 +13,7 @@ from torch import Tensor
 import triton
 
 # Import kernels
-from mamba_ssm.ops.triton.mamba3.mamba3_siso_fwd import mamba3_siso_fwd
-from mamba_ssm.ops.triton.mamba3.mamba3_siso_bwd import compute_dzdo, compute_dqkv, compute_dqktheta, compute_ddt_dtrap_dinput_states
+from mamba_ssm.ops.triton.mamba3.mamba3_siso_fwd import mamba3_siso_fwd, _siso_vjp
 from mamba_ssm.ops.triton.mamba3.angle_dt import angle_dt_fwd, angle_dt_bwd
 
 
@@ -80,7 +79,6 @@ class _Mamba3Function(torch.autograd.Function):
             pass
         
         needs_backward = any(ctx.needs_input_grad)
-        has_varlen = cu_seqlens is not None
 
         all_states_present = (Input_SSM_State is not None) and (Input_K_State is not None) and (Input_V_State is not None) and (Input_Angle_State is not None)
         all_states_absent = (Input_SSM_State is None) and (Input_K_State is None) and (Input_V_State is None) and (Input_Angle_State is None)
@@ -101,10 +99,10 @@ class _Mamba3Function(torch.autograd.Function):
             else None
         )
 
-        Out, Out_v, SSM_States, DA_CS, DA_CS_SUM, Q_rot, K_scaled, QK_dot, Scale, Gamma, Final_States = mamba3_siso_fwd(
+        Out, *_, Final_States = mamba3_siso_fwd(
             Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles_Cumsum, D, Z, Input_States,
             chunk_size=chunk_size,
-            store_states_adt_outv=needs_backward,
+            store_states_adt_outv=False,
             return_final_states=return_final_states,
             cu_seqlens=cu_seqlens,
         )
@@ -113,38 +111,16 @@ class _Mamba3Function(torch.autograd.Function):
         Final_K_State = Final_States[1] if Final_States is not None else None
         Final_V_State = Final_States[2] if Final_States is not None else None
         
+        ctx.chunk_size = chunk_size
+        ctx.return_final_states = return_final_states
         if needs_backward:
-            ctx.chunk_size = chunk_size
-            ctx.has_D = D is not None
-            ctx.has_Z = Z is not None
-            ctx.has_input_state = Input_SSM_State is not None
-            ctx.return_final_states = return_final_states
-            ctx.has_varlen = has_varlen
-            
-            # Save tensors - use empty tensor placeholders for None values
-            D_save = D if D is not None else torch.empty((), device=Q.device)
-            Z_save = Z if Z is not None else torch.empty((), device=Q.device)
-            Input_SSM_State_save = Input_SSM_State if Input_SSM_State is not None else torch.empty((), device=Q.device)
-            Input_K_State_save = Input_K_State if Input_K_State is not None else torch.empty((), device=Q.device)
-            Input_V_State_save = Input_V_State if Input_V_State is not None else torch.empty((), device=Q.device)
-            Final_SSM_State_save = Final_SSM_State if Final_SSM_State is not None else torch.empty((), device=Q.device)
-            cu_seqlens_save = cu_seqlens if cu_seqlens is not None else torch.empty((), device=Q.device, dtype=torch.int32)
-            
+            # The two generated pullbacks need only their inputs. In
+            # particular, the main scan replays its per-chunk preprocessing.
             ctx.save_for_backward(
                 Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
-                D_save, Z_save, Input_SSM_State_save, Input_K_State_save, Input_V_State_save,
-                Out, Out_v, SSM_States, DA_CS, DA_CS_SUM, Q_rot, K_scaled, QK_dot, Scale, Gamma,
-                Final_SSM_State_save, cu_seqlens_save
+                D, Z, Input_SSM_State, Input_K_State, Input_V_State, cu_seqlens,
             )
-        else:
-            ctx.chunk_size = chunk_size
-            ctx.has_D = D is not None
-            ctx.has_Z = Z is not None
-            ctx.has_input_state = Input_SSM_State is not None
-            ctx.return_final_states = return_final_states
-            ctx.has_varlen = has_varlen
-            ctx.save_for_backward()
-        
+
         if return_final_states:
             return Out, Final_Angle_State, Final_SSM_State, Final_K_State, Final_V_State
         return Out
@@ -174,98 +150,26 @@ class _Mamba3Function(torch.autograd.Function):
             raise RuntimeError("No gradients provided for backward pass.")
 
         (Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
-        D_save, Z_save, Input_SSM_State_save, Input_K_State_save, Input_V_State_save,
-        Out, Out_v, SSM_States, DA_CS, DA_CS_SUM, Q_rot, K_scaled, QK_dot, Scale, Gamma,
-        Final_SSM_State_save, cu_seqlens_save) = ctx.saved_tensors
-        
-        D = D_save if ctx.has_D else None
-        Z = Z_save if ctx.has_Z else None
-        Input_SSM_State = Input_SSM_State_save if ctx.has_input_state else None
-        Input_K_State = Input_K_State_save if ctx.has_input_state else None
-        Input_V_State = Input_V_State_save if ctx.has_input_state else None
-        cu_seqlens = cu_seqlens_save if ctx.has_varlen else None
-        
-        if grad_out is None:
-            grad_out = torch.zeros_like(Out)
-        
-        # Step 1: Compute dZ and scale grad_out if Z gating is present
-        if Z is not None:
-            dZ, grad_out_scaled = compute_dzdo(
-                grad_out, Z, Out_v, chunk_size=ctx.chunk_size
-            )
-        else:
-            dZ = None
-            grad_out_scaled = grad_out
-
-        # Step 2: Compute main gradients (dQ_mid, dK_mid, dV, dADT, dQK_dot, dD, dInput_SSM_State)
-        dQ_mid, dK_mid, dV, dADT, dQK_dot, dD, dInput_SSM_State = compute_dqkv(
-            q=Q_rot,
-            k=K_scaled,
-            v=V,
-            da_cs=DA_CS,
-            da_cs_sum=DA_CS_SUM,
-            qk_dot=QK_dot,
-            SSM_States=SSM_States,
-            do=grad_out_scaled,
-            d_ossm_state=grad_final_ssm_state,
-            d_ov_state=grad_final_v_state,
-            D=D,
-            chunk_size=ctx.chunk_size,
-            has_input_state=ctx.has_input_state,
-            Cu_Seqlens=cu_seqlens,
+         D, Z, Input_SSM_State, Input_K_State, Input_V_State, cu_seqlens) = ctx.saved_tensors
+        initial = None
+        if Input_SSM_State is not None:
+            initial = (Input_SSM_State, Input_K_State, Input_V_State)
+        final_seeds = None
+        if ctx.return_final_states:
+            final_seeds = (grad_final_ssm_state, grad_final_k_state, grad_final_v_state)
+        (dQ, dK, dV, dADT, dDT, dTrap, dQ_bias, dK_bias, dAngles_Cumsum, dD, dZ,
+         dInput_SSM_State, dInput_K_State, dInput_V_State) = _siso_vjp(
+            Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles_Cumsum, D, Z, initial,
+            dout=grad_out if grad_out is not None else torch.zeros_like(V),
+            chunk_size=ctx.chunk_size, cu_seqlens=cu_seqlens, final_seeds=final_seeds,
         )
-        
-        # Step 3: Compute gradients through rotary embeddings and biases
-        dQ, dK, dQ_bias, dK_bias, dAngles_Cumsum, dScale, dGamma = compute_dqktheta(
-            q=Q,
-            k=K,
-            scale=Scale,
-            gamma=Gamma,
-            q_bias=Q_bias,
-            k_bias=K_bias,
-            angles=Angles_Cumsum,
-            dq_in=dQ_mid,
-            dk_in=dK_mid,
-            dqk=dQK_dot,
-            d_ok_state=grad_final_k_state,
-            chunk_size=ctx.chunk_size,
-            Cu_Seqlens=cu_seqlens,
-        )
-        
-        # Step 4: Compute dDT, dTrap, and input state gradients
-        dDT, dTrap, dInput_SSM_State_final, dInput_K_State, dInput_V_State = compute_ddt_dtrap_dinput_states(
-            dscale=dScale,
-            dgamma=dGamma,
-            dt=DT,
-            trap=Trap.float(),
-            d_issm_state=dInput_SSM_State if ctx.has_input_state else None,
-            input_k_state=Input_K_State,
-            input_v_state=Input_V_State,
-            Cu_Seqlens=cu_seqlens,
-        )
-        
-        # Step 5: Compute gradients through angle_dt cumsum
         dAngles, dDT_angle, dInput_Angle_State = angle_dt_bwd(
-            grad_out=dAngles_Cumsum,
-            angle=Angles,
-            dt=DT,
-            has_init_state=ctx.has_input_state,
-            chunk_size=ctx.chunk_size,
-            grad_output_state=grad_final_angle_state if ctx.return_final_states else None,
-            cu_seqlens=cu_seqlens,
+            dAngles_Cumsum.to(Angles_Cumsum.dtype), Angles, DT,
+            has_init_state=initial is not None, chunk_size=ctx.chunk_size,
+            grad_output_state=grad_final_angle_state, cu_seqlens=cu_seqlens,
         )
-        
-        # Accumulate DT gradients from angle_dt backward
         dDT = dDT + dDT_angle
-        
-        if ctx.has_input_state:
-            dInput_SSM_State = dInput_SSM_State_final
-        else:
-            dInput_SSM_State = None
-            dInput_K_State = None
-            dInput_V_State = None
-            dInput_Angle_State = None
-        
+
         return (
             dQ,                     # Q
             dK,                     # K

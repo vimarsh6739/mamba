@@ -4,6 +4,7 @@ Mamba-3 SISO Forward Pass Triton Kernel.
 Copyright (c) 2025, Dao AI Lab, Goombalab
 """
 
+from functools import lru_cache
 from typing import Optional, Tuple
 import math
 
@@ -13,6 +14,7 @@ from einops import rearrange, repeat
 
 import triton
 import triton.language as tl
+import vtc
 from mamba_ssm.ops.triton.mamba3.utils import cos_approx, sin_approx, tanh_approx, silu, sigmoid_approx
 
 
@@ -29,6 +31,75 @@ def _prune_mamba3_siso_fwd_configs(configs, named_args, **kwargs):
     if major in (10, 12):
         return [config for config in configs if config.num_stages == 1]
     return configs
+
+
+@triton.jit
+def _prepare_qk(
+    q_pre_block, k_pre_block, angle_ptr, dt_ptr, trap_ptr, q_bias_ptr, k_bias_ptr,
+    offs_seqlen, seqlen, headdim_qk, headdim_angles,
+    stride_angles_seqlen, stride_angles_qkdim, stride_dt_seqlen, stride_trap_seqlen,
+    stride_q_bias_qkdim, stride_k_bias_qkdim,
+    CHUNK_SIZE: tl.constexpr, HEADDIM_QK: tl.constexpr, REPLAY: tl.constexpr,
+):
+    """The same biased, rotated Q/K and trapezoid factors in both phases."""
+    offs_hd = tl.arange(0, HEADDIM_QK)
+    offs_hdr = tl.arange(0, HEADDIM_QK // 2)
+    # Load rotary angles
+    angle_block = tl.load(
+        angle_ptr + offs_seqlen[:, None] * stride_angles_seqlen + offs_hdr[None, :] * stride_angles_qkdim,
+        mask=(offs_seqlen[:, None] < seqlen) & (offs_hdr[None, :] < headdim_angles), other=0.0
+    )
+
+    # Compute shifted gamma and scale
+    dt = tl.load(dt_ptr + offs_seqlen * stride_dt_seqlen, mask=offs_seqlen < seqlen, other=0.0).to(tl.float32)
+    dt_shifted = tl.load(
+        dt_ptr + (offs_seqlen + 1) * stride_dt_seqlen,
+        mask=offs_seqlen + 1 < seqlen, other=0.0).to(tl.float32)
+    trap = tl.load(trap_ptr + offs_seqlen * stride_trap_seqlen, mask=offs_seqlen < seqlen, other=0.0).to(tl.float32)
+    trap = sigmoid_approx(trap)
+    trap_shifted = tl.load(
+        trap_ptr + (offs_seqlen + 1) * stride_trap_seqlen,
+        mask=offs_seqlen + 1 < seqlen, other=0.0).to(tl.float32)
+    trap_shifted = sigmoid_approx(trap_shifted)
+
+    shifted_gamma = dt_shifted * (1 - trap_shifted)
+    gamma = dt * trap
+    scale = shifted_gamma + gamma
+
+    # Zero padded columns before the unmasked QK reduction.
+    q_bias_block = tl.load(q_bias_ptr + offs_hd * stride_q_bias_qkdim, offs_hd < headdim_qk, other=0.0)
+    q_pre_block += q_bias_block[None, :]
+    k_bias_block = tl.load(k_bias_ptr + offs_hd * stride_k_bias_qkdim, offs_hd < headdim_qk, other=0.0)
+    k_pre_block += k_bias_block[None, :]
+
+    # Compute QK dot products for skip connection
+    store_qk_dot = tl.dot(
+        q_pre_block * k_pre_block,
+        tl.full([HEADDIM_QK, 1], 1, dtype=q_pre_block.dtype)
+    ).to(q_pre_block.dtype)
+    store_qk_dot = store_qk_dot.reshape(CHUNK_SIZE)
+    store_qk_dot *= gamma
+    # Compute rotary embedding cos/sin
+    if REPLAY:
+        # Active inline PTX does not have a VTC adjoint.
+        cos_block = tl.cos(angle_block.to(tl.float32))
+        sin_block = tl.sin(angle_block.to(tl.float32))
+    else:
+        cos_block = cos_approx(angle_block.to(tl.float32))
+        sin_block = sin_approx(angle_block.to(tl.float32))
+
+    # Apply rotary embeddings to K and scale
+    k0, k1 = tl.split(tl.reshape(k_pre_block, [CHUNK_SIZE, HEADDIM_QK // 2, 2]))
+    ko0 = k0 * cos_block - k1 * sin_block
+    ko1 = k0 * sin_block + k1 * cos_block
+    k_pre_block = tl.reshape(tl.join(ko0, ko1), [CHUNK_SIZE, HEADDIM_QK]).to(k_pre_block.dtype)
+
+    # Apply rotary embeddings to Q
+    q0, q1 = tl.split(tl.reshape(q_pre_block, [CHUNK_SIZE, HEADDIM_QK // 2, 2]))
+    qo0 = q0 * cos_block - q1 * sin_block
+    qo1 = q0 * sin_block + q1 * cos_block
+    q_pre_block = tl.reshape(tl.join(qo0, qo1), [CHUNK_SIZE, HEADDIM_QK]).to(q_pre_block.dtype)
+    return q_pre_block, k_pre_block, store_qk_dot, scale, gamma
 
 
 @triton.autotune(
@@ -96,6 +167,8 @@ def mamba3_siso_fwd_kernel(
     HAS_D: tl.constexpr,
     HAS_Z: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    AD_CHUNKS: tl.constexpr = 0,
+    Final_V_State=None,
 ):
     """
     Mamba-3 forward kernel.
@@ -209,11 +282,12 @@ def mamba3_siso_fwd_kernel(
         da_cs_store_ptr = DA_CS_Store + pid_batch * stride_da_cs_store_batch + pid_head * stride_da_cs_store_head + seq_offset * stride_da_cs_store_seqlen
         da_cs_sum_store_ptr = DA_CS_SUM_Store + pid_batch * stride_da_cs_sum_store_batch + pid_head * stride_da_cs_sum_store_head + chunk_offset * stride_da_cs_sum_store_seqlen
 
-    q_store_ptr = Q_store + pid_batch * stride_q_store_batch + pid_head * stride_q_store_head + seq_offset * stride_q_store_seqlen
-    k_store_ptr = K_store + pid_batch * stride_k_store_batch + pid_head * stride_k_store_head + seq_offset * stride_k_store_seqlen
-    qk_store_ptr = QK_store + pid_batch * stride_qk_store_batch + pid_head * stride_qk_store_head + seq_offset * stride_qk_store_seqlen
-    scale_store_ptr = Scale_store + pid_batch * stride_scale_store_batch + pid_head * stride_scale_store_head + seq_offset * stride_scale_store_seqlen
-    gamma_store_ptr = Gamma_store + pid_batch * stride_gamma_store_batch + pid_head * stride_gamma_store_head + seq_offset * stride_gamma_store_seqlen
+    if not AD_CHUNKS:
+        q_store_ptr = Q_store + pid_batch * stride_q_store_batch + pid_head * stride_q_store_head + seq_offset * stride_q_store_seqlen
+        k_store_ptr = K_store + pid_batch * stride_k_store_batch + pid_head * stride_k_store_head + seq_offset * stride_k_store_seqlen
+        qk_store_ptr = QK_store + pid_batch * stride_qk_store_batch + pid_head * stride_qk_store_head + seq_offset * stride_qk_store_seqlen
+        scale_store_ptr = Scale_store + pid_batch * stride_scale_store_batch + pid_head * stride_scale_store_head + seq_offset * stride_scale_store_seqlen
+        gamma_store_ptr = Gamma_store + pid_batch * stride_gamma_store_batch + pid_head * stride_gamma_store_head + seq_offset * stride_gamma_store_seqlen
 
     if RETURN_FINAL_STATES:
         final_ssm_state_ptr = Final_SSM_State + seq_idx * stride_final_ssm_state_seq + pid_head * stride_final_ssm_state_head
@@ -246,18 +320,19 @@ def mamba3_siso_fwd_kernel(
             block_shape=[CHUNK_SIZE, HEADDIM_V],
         )
 
-    q_store_desc = tl.make_tensor_descriptor(
-        q_store_ptr,
-        shape=[seqlen, headdim_qk],
-        strides=[stride_q_store_seqlen, stride_q_store_qkdim],
-        block_shape=[CHUNK_SIZE, HEADDIM_QK],
-    )
-    k_store_desc = tl.make_tensor_descriptor(
-        k_store_ptr,
-        shape=[seqlen, headdim_qk],
-        strides=[stride_k_store_seqlen, stride_k_store_qkdim],
-        block_shape=[CHUNK_SIZE, HEADDIM_QK],
-    )
+    if not AD_CHUNKS:
+        q_store_desc = tl.make_tensor_descriptor(
+            q_store_ptr,
+            shape=[seqlen, headdim_qk],
+            strides=[stride_q_store_seqlen, stride_q_store_qkdim],
+            block_shape=[CHUNK_SIZE, HEADDIM_QK],
+        )
+        k_store_desc = tl.make_tensor_descriptor(
+            k_store_ptr,
+            shape=[seqlen, headdim_qk],
+            strides=[stride_k_store_seqlen, stride_k_store_qkdim],
+            block_shape=[CHUNK_SIZE, HEADDIM_QK],
+        )
     o_desc = tl.make_tensor_descriptor(
         o_ptr,
         shape=[seqlen, headdim_v],
@@ -272,83 +347,29 @@ def mamba3_siso_fwd_kernel(
             block_shape=[HEADDIM_V, HEADDIM_QK],
         )
 
-    # Phase 1: Preprocessing - Apply bias, rotary embeddings, compute QK dots.
-    for chunk_idx in range(num_chunks):
-        chunk_start = chunk_idx * CHUNK_SIZE
-        offs_seqlen = chunk_start + tl.arange(0, CHUNK_SIZE)
-        offs_hd = tl.arange(0, HEADDIM_QK)
-        offs_hdr = tl.arange(0, HEADDIM_QK // 2)
-
-        # Load Q and K blocks via TMA
-        q_pre_block = q_desc.load([chunk_start, 0])
-        k_pre_block = k_desc.load([chunk_start, 0])
-
-        # Load rotary angles
-        angle_block = tl.load(
-            angle_ptr + offs_seqlen[:, None] * stride_angles_seqlen + offs_hdr[None, :] * stride_angles_qkdim,
-            mask=(offs_seqlen[:, None] < seqlen) & (offs_hdr[None, :] < headdim_angles), other=0.0
-        )
-
-        # Compute shifted gamma and scale
-        dt = tl.load(dt_ptr + offs_seqlen * stride_dt_seqlen, mask=offs_seqlen < seqlen, other=0.0).to(tl.float32)
-        dt_shifted = tl.load(
-            dt_ptr + (offs_seqlen + 1) * stride_dt_seqlen,
-            mask=offs_seqlen + 1 < seqlen, other=0.0).to(tl.float32)
-        trap = tl.load(trap_ptr + offs_seqlen * stride_trap_seqlen, mask=offs_seqlen < seqlen, other=0.0).to(tl.float32)
-        trap = sigmoid_approx(trap)
-        trap_shifted = tl.load(
-            trap_ptr + (offs_seqlen + 1) * stride_trap_seqlen,
-            mask=offs_seqlen + 1 < seqlen, other=0.0).to(tl.float32)
-        trap_shifted = sigmoid_approx(trap_shifted)
-
-        shifted_gamma = dt_shifted * (1 - trap_shifted)
-        gamma = dt * trap
-        scale = shifted_gamma + gamma
-
-        # Store scale and shifted gamma for backward pass
-        tl.store(gamma_store_ptr + offs_seqlen * stride_gamma_store_seqlen, gamma, mask=offs_seqlen < seqlen)
-        tl.store(scale_store_ptr + offs_seqlen * stride_scale_store_seqlen, scale, mask=offs_seqlen < seqlen)
-
-        # Add biases to Q and K
-        q_bias_block = tl.load(q_bias_ptr + offs_hd * stride_q_bias_qkdim, offs_hd < headdim_qk)
-        q_pre_block += q_bias_block[None, :]
-        k_bias_block = tl.load(k_bias_ptr + offs_hd * stride_k_bias_qkdim, offs_hd < headdim_qk)
-        k_pre_block += k_bias_block[None, :]
-
-        # Compute QK dot products for skip connection
-        store_qk_dot = tl.dot(
-            q_pre_block * k_pre_block,
-            tl.full([HEADDIM_QK, 1], 1, dtype=q_pre_block.dtype)
-        ).to(q_pre_block.dtype)
-        store_qk_dot = store_qk_dot.reshape(CHUNK_SIZE)
-        store_qk_dot *= gamma
-        tl.store(qk_store_ptr + offs_seqlen * stride_qk_store_seqlen, store_qk_dot, mask=offs_seqlen < seqlen)
-
-        # Compute rotary embedding cos/sin
-        cos_block = cos_approx(angle_block.to(tl.float32))
-        sin_block = sin_approx(angle_block.to(tl.float32))
-
-        # Apply rotary embeddings to K and scale
-        k0, k1 = tl.split(tl.reshape(k_pre_block, [CHUNK_SIZE, HEADDIM_QK // 2, 2]))
-        ko0 = k0 * cos_block - k1 * sin_block
-        ko1 = k0 * sin_block + k1 * cos_block
-        k_pre_block = tl.reshape(tl.join(ko0, ko1), [CHUNK_SIZE, HEADDIM_QK]).to(k_pre_block.dtype)
-
-        if chunk_idx == num_chunks - 1 and RETURN_FINAL_STATES:
-            tl.store(final_k_state_ptr + tl.arange(0, CHUNK_SIZE)[:, None] * stride_final_k_state_chunk
-                + offs_hd[None, :] * stride_final_k_state_qkdim,
-                k_pre_block,
-                mask=(offs_hd[None, :] < headdim_qk))
-
-        k_pre_block *= scale[:, None]
-        k_store_desc.store([chunk_start, 0], k_pre_block)
-
-        # Apply rotary embeddings to Q
-        q0, q1 = tl.split(tl.reshape(q_pre_block, [CHUNK_SIZE, HEADDIM_QK // 2, 2]))
-        qo0 = q0 * cos_block - q1 * sin_block
-        qo1 = q0 * sin_block + q1 * cos_block
-        q_pre_block = tl.reshape(tl.join(qo0, qo1), [CHUNK_SIZE, HEADDIM_QK]).to(q_pre_block.dtype)
-        q_store_desc.store([chunk_start, 0], q_pre_block)
+    # Phase 1: keep forward preprocessing separate to limit register pressure.
+    if not AD_CHUNKS:
+        for chunk_idx in range(num_chunks):
+            chunk_start = chunk_idx * CHUNK_SIZE
+            offs_seqlen = chunk_start + tl.arange(0, CHUNK_SIZE)
+            offs_hd = tl.arange(0, HEADDIM_QK)
+            q_rot, k_rot, qk_dot, scale, gamma = _prepare_qk(
+                q_desc.load([chunk_start, 0]), k_desc.load([chunk_start, 0]),
+                angle_ptr, dt_ptr, trap_ptr, q_bias_ptr, k_bias_ptr,
+                offs_seqlen, seqlen, headdim_qk, headdim_angles,
+                stride_angles_seqlen, stride_angles_qkdim, stride_dt_seqlen, stride_trap_seqlen,
+                stride_q_bias_qkdim, stride_k_bias_qkdim,
+                CHUNK_SIZE, HEADDIM_QK, False,
+            )
+            tl.store(gamma_store_ptr + offs_seqlen * stride_gamma_store_seqlen, gamma, mask=offs_seqlen < seqlen)
+            tl.store(scale_store_ptr + offs_seqlen * stride_scale_store_seqlen, scale, mask=offs_seqlen < seqlen)
+            tl.store(qk_store_ptr + offs_seqlen * stride_qk_store_seqlen, qk_dot, mask=offs_seqlen < seqlen)
+            if chunk_idx == num_chunks - 1 and RETURN_FINAL_STATES:
+                tl.store(final_k_state_ptr + tl.arange(0, CHUNK_SIZE)[:, None] * stride_final_k_state_chunk
+                    + offs_hd[None, :] * stride_final_k_state_qkdim,
+                    k_rot, mask=offs_hd[None, :] < headdim_qk)
+            k_store_desc.store([chunk_start, 0], k_rot * scale[:, None])
+            q_store_desc.store([chunk_start, 0], q_rot)
 
     # Phase 2: Main computation and output generation.
     if HAS_INITIAL_STATES:
@@ -377,7 +398,7 @@ def mamba3_siso_fwd_kernel(
     else:
         D_val = 0.0
 
-    for chunk_idx in range(num_chunks):
+    for chunk_idx in range(AD_CHUNKS if AD_CHUNKS else num_chunks):
         chunk_start = chunk_idx * CHUNK_SIZE
         offs_seqlen = chunk_start + tl.arange(0, CHUNK_SIZE)
 
@@ -385,9 +406,28 @@ def mamba3_siso_fwd_kernel(
         adt_ptrs = adt_ptr + offs_seqlen * stride_adt_seqlen
         da = tl.load(adt_ptrs, mask=offs_seqlen < seqlen, other=0.0) * 1.44269504089  # log2(e)
 
-        # Load preprocessed Q, K, V blocks
-        q_block = q_store_desc.load([chunk_start, 0])
-        k_block = k_store_desc.load([chunk_start, 0])
+        # During AD, replay phase 1 in the consuming iteration. Preserve
+        # the casts at the descriptor boundary without writing Q/K scratch.
+        if AD_CHUNKS:
+            q_rot, k_rot, qk_dot, scale, gamma = _prepare_qk(
+                q_desc.load([chunk_start, 0]), k_desc.load([chunk_start, 0]),
+                angle_ptr, dt_ptr, trap_ptr, q_bias_ptr, k_bias_ptr,
+                offs_seqlen, seqlen, headdim_qk, headdim_angles,
+                stride_angles_seqlen, stride_angles_qkdim, stride_dt_seqlen, stride_trap_seqlen,
+                stride_q_bias_qkdim, stride_k_bias_qkdim,
+                CHUNK_SIZE, HEADDIM_QK, True,
+            )
+            q_block = q_rot.to(Q.dtype.element_ty)
+            k_block = (k_rot * scale[:, None]).to(K.dtype.element_ty)
+            if RETURN_FINAL_STATES:
+                if chunk_idx == num_chunks - 1:
+                    # Differentiate the final element selected by the wrapper.
+                    key = tl.sum(tl.where(offs_seqlen[:, None] == seqlen - 1, k_rot, 0.0), axis=0)
+                    cols = tl.arange(0, HEADDIM_QK)
+                    tl.store(final_k_state_ptr + cols * stride_final_k_state_qkdim, key, cols < headdim_qk)
+        else:
+            q_block = q_store_desc.load([chunk_start, 0])
+            k_block = k_store_desc.load([chunk_start, 0])
         v_block = v_desc.load([chunk_start, 0])
         if HAS_Z:
             z_block = z_desc.load([chunk_start, 0])
@@ -418,7 +458,8 @@ def mamba3_siso_fwd_kernel(
         acc_o += tl.dot(s_block.to(v_block.dtype), v_block)
 
         # Add D-skip connection and subtract QK dot contribution
-        qk_dot = tl.load(qk_store_ptr + offs_seqlen * stride_qk_store_seqlen, mask=offs_seqlen < seqlen, other=0.0)
+        if not AD_CHUNKS:
+            qk_dot = tl.load(qk_store_ptr + offs_seqlen * stride_qk_store_seqlen, mask=offs_seqlen < seqlen, other=0.0)
         acc_o += (D_val + qk_dot)[:, None] * v_block
 
         if STORE_SSM_STATES_ADT_OUTV:
@@ -445,6 +486,11 @@ def mamba3_siso_fwd_kernel(
 
     # Store final states if requested
     if RETURN_FINAL_STATES:
+        if AD_CHUNKS:
+            # The wrapper also returns V at each sequence's last position.
+            cols = tl.arange(0, HEADDIM_V)
+            last = tl.load(v_ptr + (seqlen - 1) * stride_v_seqlen + cols * stride_v_vdim, cols < headdim_v, 0.)
+            tl.store(Final_V_State + (seq_idx * nheads + pid_head) * headdim_v + cols, last, cols < headdim_v)
         tl.store(final_ssm_state_ptr + tl.arange(0, HEADDIM_V)[:, None] * stride_final_ssm_state_vdim
             + tl.arange(0, HEADDIM_QK)[None, :] * stride_final_ssm_state_qkdim,
             acc_ssm_states,
@@ -730,3 +776,65 @@ def mamba3_siso_fwd(
 
     return (Out, Out_v, SSM_States, DA_CS_Store, DA_CS_SUM_Store,
             Q_store, K_store, QK_store, Scale_store, Gamma_store, Final_States)
+
+
+@lru_cache(None)
+def _siso_reverse(has_d, has_z, initial):
+    names = ("Q", "K", "V", "ADT", "DT", "Trap", "Q_bias", "K_bias", "Angles")
+    if has_d:
+        names += ("D",)
+    if has_z:
+        names += ("Z",)
+    if initial:
+        names += ("Initial_SSM_State", "Initial_K_State", "Initial_V_State")
+    return vtc.autodiff(mamba3_siso_fwd_kernel, fast_math=True, zeroed_grad_args=names)
+
+
+def _siso_vjp(Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, D, Z, Initial_States,
+              *, dout, chunk_size, cu_seqlens=None, final_seeds=None):
+    """Pull back the main SISO launch after the separate angle scan."""
+    b, t, g, n = Q.shape
+    _, _, h, p = V.shape
+    is_varlen = cu_seqlens is not None
+    seqs = cu_seqlens.numel() - 1 if is_varlen else b
+    assert Q.shape == K.shape and dout.shape == V.shape
+    assert h % g == 0 and (not is_varlen or b == 1)
+    assert ADT.shape == DT.shape == Trap.shape == (b, h, t)
+    assert Q_bias.shape == K_bias.shape == (h, n)
+    assert Angles.shape[:3] == (b, t, h)
+    initial = Initial_States if Initial_States is not None else (None,) * 3
+    inputs = (Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, D, Z, *initial)
+    inputs = tuple(v.contiguous() if v is not None else None for v in inputs)
+    grads = tuple(torch.zeros_like(v, dtype=torch.float32) if v is not None else None for v in inputs)
+    active = tuple(vtc.Duplicated(x, dx) if x is not None else None for x, dx in zip(inputs, grads))
+    dout = dout.contiguous()
+    ds = dk = dv = None
+    if final_seeds is not None:
+        ds, dk, dv = (g.contiguous() for g in final_seeds)
+        assert ds.shape == (seqs, h, p, n)
+        assert dk.shape == (seqs, h, n) and dv.shape == (seqs, h, p)
+
+    def seed(x):
+        return vtc.DuplicatedNoNeed.from_seed(x) if x is not None else None
+
+    ranks = (4, 4, 4, 3, 3, 3, 2, 2, 4, 1, 4, 4, 3, 3)
+    strides = [s for value, rank in zip(inputs, ranks)
+               for s in (value.stride() if value is not None else (0,) * rank)]
+    # Replay has no materialized Q/K or per-chunk history. Only the
+    # output and the optional final states receive seeds.
+    grid = (h, b, seqs) if is_varlen else (h, b)
+    reverse = _siso_reverse(D is not None, Z is not None, Initial_States is not None)
+    with torch.cuda.device(V.device.index):
+        reverse[grid](
+            *active, vtc.Const(cu_seqlens),
+            seed(dout), None, None, None, None, None, None, None, None, None, seed(ds), seed(dk),
+            *strides, cu_seqlens.stride(0) if is_varlen else 0,
+            *dout.stride(), *((0,) * (4 + 4 + 3 + 3 + 4 + 4 + 3 + 3 + 3)),
+            *(ds.stride() if ds is not None else (0, 0, 0, 0)),
+            *((dk.stride(0), dk.stride(1), 0, dk.stride(2)) if dk is not None else (0, 0, 0, 0)),
+            t, g, n, p, Angles.shape[-1], chunk_size, triton.next_power_of_2(n), triton.next_power_of_2(p),
+            STORE_SSM_STATES_ADT_OUTV=False, HAS_INITIAL_STATES=Initial_States is not None,
+            RETURN_FINAL_STATES=final_seeds is not None, HAS_D=D is not None, HAS_Z=Z is not None,
+            IS_VARLEN=is_varlen, AD_CHUNKS=triton.cdiv(t, chunk_size), Final_V_State=seed(dv),
+        )
+    return grads
