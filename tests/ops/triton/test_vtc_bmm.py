@@ -5,11 +5,12 @@ from torch.nn import functional as F
 from mamba_ssm.ops.triton.ssd_bmm import _bmm_chunk_bwd, _bmm_chunk_fwd, _bmm_chunk_vjp
 
 
-@pytest.mark.parametrize("grouped", [False, True])
-def test_bmm_chunk(grouped, monkeypatch):
+@pytest.mark.parametrize("grouped, private", [(False, False), (True, False), (True, True)])
+def test_bmm_chunk(grouped, private, monkeypatch):
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(313)
-    c, t, d = 64, 103, 48
+    c, t, d = (128, 231, 48) if private else (64, 103, 48)
     shape = (2, t, 2, d) if grouped else (2, t, d)
     a, b = torch.randn(2, *shape, device="cuda").unbind()
     seq = (torch.arange(t, device="cuda") // 25).int().expand(2, -1).contiguous() if grouped else None
@@ -30,6 +31,10 @@ def test_bmm_chunk(grouped, monkeypatch):
         original = [v.clone() for v in (a, b, seed)]
         expected = torch.autograd.grad(ref, (ra, rb), seed.double(), retain_graph=True)
         da, db = _bmm_chunk_vjp(a, b, seed, seq)
+        if private:
+            for _ in range(3):
+                again = _bmm_chunk_vjp(a, b, seed, seq)
+                assert torch.equal(again[0], da) and torch.equal(again[1], db)
         for got, want in zip((da, db), expected):
             torch.testing.assert_close(got.double(), want, atol=1e-5, rtol=3e-6)
         g = seed * mask if grouped else seed

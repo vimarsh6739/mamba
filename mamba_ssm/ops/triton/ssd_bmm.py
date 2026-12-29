@@ -10,7 +10,9 @@ import triton
 import triton.language as tl
 import vtc
 
-from mamba_ssm.utils.determinism import autotune_configs
+from mamba_ssm.utils.determinism import (
+    autotune_configs, use_deterministic_mode, tile_bounds, repeat_input, reduce_copies,
+)
 
 
 @triton.autotune(
@@ -42,6 +44,7 @@ def _bmm_chunk_fwd_kernel(
     dot_dtype: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
+    PRIVATE: tl.constexpr = False,
 ):
     pid_b = tl.program_id(axis=1)
     pid_ch = tl.program_id(axis=2)
@@ -53,6 +56,9 @@ def _bmm_chunk_fwd_kernel(
     if IS_CAUSAL:
         if pid_n * BLOCK_SIZE_N >= (pid_m + 1) * BLOCK_SIZE_M:
             return
+    if PRIVATE:
+        a_ptr += pid_n * tl.num_programs(1) * stride_a_batch
+        b_ptr += pid_m * tl.num_programs(1) * stride_b_batch
     a_ptr += pid_b * stride_a_batch + pid_c * chunk_size * stride_a_seqlen + pid_h * stride_a_head
     b_ptr += pid_b * stride_b_batch + pid_c * chunk_size * stride_b_seqlen + pid_h * stride_b_head
     if HAS_SEQ_IDX:
@@ -180,13 +186,19 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
     # A and B can be different contiguous views in one packed allocation.
     if a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr():
         b = b.clone()
+    private = use_deterministic_mode()
+    if private:
+        m, n = tile_bounds(_bmm_chunk_fwd_kernel, chunk_size, chunk_size)
+        a, b = repeat_input(a, n), repeat_input(b, m)
     da = None if only_b else torch.zeros_like(a, dtype=torch.float32)
     if residual is None:
         db = torch.zeros_like(b, dtype=torch.float32)
         reverse = _bmm_reverse_b if only_b else _bmm_reverse
     else:
-        assert only_b and residual.shape == b.shape
-        db = torch.empty_like(b, dtype=torch.float32).copy_(residual)
+        assert only_b and residual.shape == b[:batch].shape
+        # Include the supplied residual just once, even for a tiled sum.
+        db = torch.zeros_like(b, dtype=torch.float32)
+        db[:batch].copy_(residual)
         reverse = _bmm_accumulate_b
     types = (a.dtype, dout.dtype if only_b else b.dtype)
     dot_dtype = (tl.bfloat16 if torch.bfloat16 in types else
@@ -203,8 +215,12 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
             dout.stride(0), dout.stride(1), dout.stride(2) if groups else 0,
             dout.stride(-2), dout.stride(-1),
             *(seq_idx.stride() if seq_idx is not None else (0, 0)),
-            causal, dot_dtype, HAS_SEQ_IDX=seq_idx is not None,
+            causal, dot_dtype, HAS_SEQ_IDX=seq_idx is not None, PRIVATE=private,
         )
+    if private:
+        db = reduce_copies(db, m)
+        if not only_b:
+            da = reduce_copies(da, n)
     if only_b:
         return None, db
     return da.to(a.dtype), db.to(b.dtype)
