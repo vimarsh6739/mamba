@@ -1,0 +1,75 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from mamba_ssm.ops.triton.layer_norm import layer_norm_fn, layer_norm_linear_fn
+
+
+@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed"])
+def test_vtc_layer_norm(variant):
+    torch.manual_seed(42)
+    n, d = 21, 113
+
+    def rand(*shape, dtype=torch.float32):
+        return torch.randn(shape, device="cuda", dtype=dtype, requires_grad=True)
+
+    x = rand(n, d, dtype=torch.float16 if variant == "mixed" else torch.float32)
+    w, b = rand(d), rand(d)
+    args = [x, w, b]
+    ref_x = x.double()
+    rms = variant in ("mixed", "scale")
+    if variant == "plain":
+        result = (layer_norm_fn(x, w, b),)
+    else:
+        res = rand(n, d)
+        args.append(res)
+        if variant == "linear":
+            mat, bias = rand(9, d), rand(9)
+            args.extend([mat, bias])
+            result = layer_norm_linear_fn(x, w, b, mat, bias, res, prenorm=True)
+        else:
+            parallel = variant in ("parallel", "dropout")
+            x1, w1, b1 = (rand(n, d), rand(d), rand(d)) if parallel else (None, None, None)
+            p = 0.25 if variant == "dropout" else 0.0
+            scale = rand(n).detach() if variant == "scale" else None
+            result = layer_norm_fn(
+                x, w, b, res, x1, w1, b1, dropout_p=p, rowscale=scale, prenorm=True,
+                is_rms_norm=rms, return_dropout_mask=bool(p),
+            )
+            if parallel:
+                args.extend([x1, w1, b1])
+                if p:
+                    *result, keep, keep1 = result
+                    ref_x = (ref_x * keep + x1.double() * keep1) / (1 - p)
+                else:
+                    ref_x = ref_x + x1.double()
+            if scale is not None:
+                ref_x = ref_x * scale[:, None].double()
+        ref_x = ref_x + res.double()
+    u = ref_x if rms else ref_x - ref_x.mean(1, keepdim=True)
+    u = u * (u.square().mean(1, keepdim=True) + 1e-6).rsqrt()
+    ref = [u * w.double() + b.double()]
+    if variant == "linear":
+        ref = [F.linear(ref[0], mat.double(), bias.double())]
+    if variant in ("parallel", "dropout"):
+        ref.append(u * w1.double() + b1.double())
+    if variant != "plain":
+        ref.append(ref_x)
+    for y, expected in zip(result, ref, strict=True):
+        # Match the forward store. The mixed case returns FP16 y and FP32 residual.
+        if y.dtype == torch.float16:
+            # Allow exactly the final cast's rounding interval on top of FP32 error.
+            neighbor = torch.nextafter(y.detach(), expected.sign().to(y.dtype) * float("inf"))
+            ulp = (neighbor.double() - y.detach().double()).abs()
+            assert ((y.double() - expected).abs() <= ulp * 0.5 + 2e-5).all()
+        else:
+            torch.testing.assert_close(y.double(), expected, atol=2e-5, rtol=1e-5)
+    initial = [v.detach().clone() for v in args]
+    for zero in (False, True):
+        seeds = [(torch.zeros_like if zero else torch.randn_like)(y) for y in result]
+        copies = [v.clone() for v in seeds]
+        want = torch.autograd.grad(ref, args, [s.double() for s in seeds], retain_graph=True)
+        got = torch.autograd.grad(result, args, seeds, retain_graph=True)
+        for g, expected in zip(got, want, strict=True):
+            torch.testing.assert_close(g, expected, atol=2e-5, rtol=1e-5)
+        assert all(torch.equal(v, w) for v, w in zip(seeds + args, copies + initial))
