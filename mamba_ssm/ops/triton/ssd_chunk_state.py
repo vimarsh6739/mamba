@@ -122,7 +122,7 @@ def _chunk_state_fwd_kernel(
     # Pointers to matrices
     x_ptr, b_ptr, states_ptr, dt_ptr, dA_cumsum_ptr, seq_idx_ptr,
     # Matrix dimensions
-    hdim, dstate, chunk_size,
+    hdim, dstate, chunk_size: tl.constexpr,
     batch, seqlen, nheads_ngroups_ratio,
     # Strides
     stride_x_batch, stride_x_seqlen, stride_x_head, stride_x_hdim,
@@ -165,7 +165,8 @@ def _chunk_state_fwd_kernel(
         seq_idx_last = tl.load(seq_idx_ptr + (chunk_size_limit - 1) * stride_seq_idx_seqlen)
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in range(0, chunk_size_limit, BLOCK_SIZE_K):
+    # VTC needs a bounded loop for scratch. Loads still mask the partial last chunk.
+    for k in range(0, chunk_size, BLOCK_SIZE_K):
         x = tl.load(x_ptrs, mask=(offs_m[:, None] < hdim) & (offs_k[None, :] < chunk_size_limit - k), other=0.0)
         b = tl.load(b_ptrs, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < dstate), other=0.0).to(tl.float32)
         dA_cs_k = tl.load(dA_cumsum_ptrs, mask=offs_k < chunk_size_limit - k, other=0.0).to(tl.float32)
@@ -756,6 +757,42 @@ def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_f
     return states
 
 
+_chunk_state_reverse = vtc.autodiff(
+    _chunk_state_fwd_kernel, fast_math=True,
+    zeroed_grad_args=("x_ptr", "b_ptr", "dt_ptr", "dA_cumsum_ptr"),
+)
+
+
+def _chunk_state_vjp(B, x, dt, dA_cumsum, dstates, seq_idx=None):
+    batch, seqlen, nheads, headdim = x.shape
+    _, _, nchunks, chunk_size = dt.shape
+    _, _, ngroups, dstate = B.shape
+    assert nheads % ngroups == 0
+    assert B.shape == (batch, seqlen, ngroups, dstate)
+    assert dt.shape == dA_cumsum.shape == (batch, nheads, nchunks, chunk_size)
+    assert dstates.shape == (batch, nchunks, nheads, headdim, dstate)
+    if seq_idx is not None:
+        assert seq_idx.shape == (batch, seqlen)
+    # Shared groups and independent tiles can contribute to every input.
+    # Match element strides and accumulate before narrowing the gradients.
+    x, B, dt, dA, seed = (t.contiguous() for t in (x, B, dt, dA_cumsum, dstates))
+    dx, dB, ddt, ddA = (torch.zeros_like(t, dtype=torch.float32) for t in (x, B, dt, dA))
+    grid = lambda meta: (triton.cdiv(headdim, meta["BLOCK_SIZE_M"]) *
+                         triton.cdiv(dstate, meta["BLOCK_SIZE_N"]), batch * nchunks, nheads)
+    with torch.cuda.device(x.device.index):
+        _chunk_state_reverse[grid](
+            vtc.Duplicated(x, dx), vtc.Duplicated(B, dB), vtc.DuplicatedNoNeed.from_seed(seed),
+            vtc.Duplicated(dt, ddt), vtc.Duplicated(dA, ddA), vtc.Const(seq_idx),
+            headdim, dstate, chunk_size, batch, seqlen, nheads // ngroups,
+            *x.stride(), *B.stride(), *seed.stride(),
+            dt.stride(0), dt.stride(2), dt.stride(1), dt.stride(3),
+            dA.stride(0), dA.stride(2), dA.stride(1), dA.stride(3),
+            *(seq_idx.stride() if seq_idx is not None else (0, 0)),
+            HAS_SEQ_IDX=seq_idx is not None,
+        )
+    return dB, dx, ddt, ddA
+
+
 def _chunk_state_bwd_dx(B, x, dt, dA_cumsum, dstates, dx=None):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -980,16 +1017,8 @@ class ChunkStateFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dstates):
         B, x, dt, dA_cumsum = ctx.saved_tensors
-        batch, seqlen, nheads, headdim = x.shape
-        _, _, nchunks, chunk_size = dt.shape
-        _, _, ngroups, dstate = B.shape
-        assert dstates.shape == (batch, nchunks, nheads, headdim, dstate)
-        if dstates.stride(-1) != 1:
-            dstates = dstates.contiguous()
-        dx, ddt, ddA_cumsum = _chunk_state_bwd_dx(B, x, dt, dA_cumsum, dstates)
-        dB = _chunk_state_bwd_db(x, dt, dA_cumsum, dstates, ngroups=ngroups)
-        dB = dB.to(B.dtype)
-        return dB, dx, ddt, ddA_cumsum, None
+        dB, dx, ddt, ddA = _chunk_state_vjp(B, x, dt, dA_cumsum, dstates)
+        return dB.to(B.dtype), dx.to(x.dtype), ddt.to(dt.dtype), ddA.to(dA_cumsum.dtype), None
 
 
 def chunk_state(B, x, dt, dA_cumsum, states_in_fp32=True):
