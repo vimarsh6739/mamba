@@ -51,3 +51,32 @@ def test_segsum(consumer):
         return ops._dacs_vjp(x, (prefix, suffix, seg), c)
 
     verify(x, logs, refs, reverse, leaf, consumer)
+
+
+@pytest.mark.parametrize("consumer", [True, False])
+def test_packed_segsum(consumer):
+    c = 16
+    torch.manual_seed(755)
+    bounds = [0, 13, 45, 68, 73]
+    cu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
+    n = bounds[-1]
+    x = -torch.rand(1, 3, n, device="cuda") * 0.1 if consumer else torch.randn(1, 3, n, device="cuda") * 0.1
+    leaf = x.double().requires_grad_()
+    prefix, suffix = [], []
+    matrix = leaf.new_zeros(1, 3, n // c + len(bounds) - 1, c, c)
+    for i, (start, end) in enumerate(zip(bounds, bounds[1:])):
+        p, s, m = reference(leaf[..., start:end], c)
+        prefix.append(p)
+        suffix.append(s)
+        offset = start // c + i
+        matrix[:, :, offset : offset + m.shape[2]] = m
+    refs = (torch.cat(prefix, -1), torch.cat(suffix, -1), matrix)
+    logs = ops.compute_dacs_segsum_triton_varlen(x, c, cu)
+
+    def reverse(prefix, suffix, seg):
+        if consumer:
+            return ops.bwd_dadt_fused_triton_varlen(seg, logs[2], prefix, suffix, logs[0], logs[1], c, cu)
+        return ops._dacs_vjp(x, (prefix, suffix, seg), c, cu_seqlens=cu)
+
+    verify(x, logs, refs, reverse, leaf, consumer)
+    assert cu.tolist() == bounds

@@ -227,6 +227,7 @@ def dacs_segsum_kernel_varlen(
     SEQLEN,
     NUM_SEQUENCES: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
+    base_cs=None, base_rev=None, base_seg=None,
 ):
     """Varlen version of dacs_segsum_kernel.
 
@@ -258,27 +259,38 @@ def dacs_segsum_kernel_varlen(
     da_chunk = tl.load(da_ptr + base_da + offs_seq * stride_da_seq, mask=mask, other=0.0)
 
     da_cs = tl.cumsum(da_chunk, axis=0)
-    da_cs = tl.minimum(da_cs, 0.0)
 
     da_cs_rev_inclusive = tl.cumsum(da_chunk, axis=0, reverse=True)
     da_cs_rev = da_cs_rev_inclusive - da_chunk
-    da_cs_rev = tl.minimum(da_cs_rev, 0.0)
 
     base_da_cs = pid_batch * stride_da_cs_batch + pid_head * stride_da_cs_head
     base_da_cs_rev = pid_batch * stride_da_cs_rev_batch + pid_head * stride_da_cs_rev_head
-    tl.store(da_cs_ptr + base_da_cs + offs_seq * stride_da_cs_seq, da_cs, mask=mask)
-    tl.store(da_cs_rev_ptr + base_da_cs_rev + offs_seq * stride_da_cs_rev_seq, da_cs_rev, mask=mask)
+    prefix_index = base_da_cs + offs_seq * stride_da_cs_seq
+    suffix_index = base_da_cs_rev + offs_seq * stride_da_cs_rev_seq
+    if base_cs is None:
+        da_cs = tl.minimum(da_cs, 0.0)
+        da_cs_rev = tl.minimum(da_cs_rev, 0.0)
+    else:
+        da_cs = _exp_at_saved_log(da_cs, tl.load(base_cs + prefix_index, mask, 0.0))
+        da_cs_rev = _exp_at_saved_log(da_cs_rev, tl.load(base_rev + suffix_index, mask, 0.0))
+    tl.store(da_cs_ptr + prefix_index, da_cs, mask=mask)
+    tl.store(da_cs_rev_ptr + suffix_index, da_cs_rev, mask=mask)
 
     offs_i = offs[:, None]
     offs_j = offs[None, :]
     segsum = tl.where(offs_i > offs_j, da_chunk[:, None], 0.0)
     segsum = tl.cumsum(segsum, axis=0)
-    segsum = tl.minimum(segsum, 0.0)
 
     base_segsum = (pid_batch * stride_segsum_batch +
                    pid_head * stride_segsum_head +
                    pid_chunk * stride_segsum_chunk)
-    tl.store(segsum_ptr + base_segsum + offs_i * stride_segsum_row + offs_j * stride_segsum_col, segsum)
+    seg_index = base_segsum + offs_i * stride_segsum_row + offs_j * stride_segsum_col
+    if base_seg is None:
+        segsum = tl.minimum(segsum, 0.0)
+    else:
+        # MIMO supplies segment cotangents in (key, query) order.
+        segsum = tl.trans(_exp_at_saved_log(segsum, tl.load(base_seg + seg_index)))
+    tl.store(segsum_ptr + seg_index, segsum)
 
 
 # ============================================================================
@@ -375,10 +387,22 @@ def dacs_segsum_kernel(
 _dacs_reverse = vtc.autodiff(dacs_segsum_kernel, fast_math=True, zeroed_grad_args=("da_ptr",))
 
 
-def _dacs_vjp(da, seeds, chunk_size, *, saved=None):
+_dacs_reverse_varlen = vtc.autodiff(dacs_segsum_kernel_varlen, fast_math=True, zeroed_grad_args=("da_ptr",))
+
+
+def _dacs_vjp(da, seeds, chunk_size, *, saved=None, cu_seqlens=None):
     """Differentiate raw log outputs, or MIMO's consumer at saved log values."""
     batch, heads, length = seeds[0].shape
-    chunks = triton.cdiv(length, chunk_size)
+    if cu_seqlens is None:
+        chunks = triton.cdiv(length, chunk_size)
+        reverse = _dacs_reverse
+        mapping, strides, sizes = (), (), (length, chunk_size)
+    else:
+        chunks, seq, local = _build_varlen_chunk_mapping(cu_seqlens, chunk_size)
+        reverse = _dacs_reverse_varlen
+        mapping = (vtc.Const(cu_seqlens), vtc.Const(seq), vtc.Const(local))
+        strides = (cu_seqlens.stride(0), seq.stride(0), local.stride(0))
+        sizes = (length, cu_seqlens.numel() - 1, chunk_size)
     assert seeds[1].shape == seeds[0].shape
     assert seeds[2].shape == (batch, heads, chunks, chunk_size, chunk_size)
     if saved is not None:
@@ -394,12 +418,12 @@ def _dacs_vjp(da, seeds, chunk_size, *, saved=None):
     dadt = torch.zeros_like(da, dtype=torch.float32)
     prefix, suffix, segments = (g.contiguous() for g in seeds)
     with torch.cuda.device(da.device.index):
-        _dacs_reverse[(batch, heads, chunks)](
+        reverse[(batch, heads, chunks)](
             vtc.Duplicated(da, dadt),
             vtc.DuplicatedNoNeed.from_seed(prefix), vtc.DuplicatedNoNeed.from_seed(suffix),
-            vtc.DuplicatedNoNeed.from_seed(segments),
+            vtc.DuplicatedNoNeed.from_seed(segments), *mapping,
             *da.stride(), *prefix.stride(), *suffix.stride(), *segments.stride(),
-            length, chunk_size, *bases,
+            *strides, *sizes, *bases,
         )
     return dadt
 
@@ -866,149 +890,8 @@ def compute_dtrap_ddt_varlen_ref(
 
 # ============================================================================
 # Public wrappers – varlen (variable-length sequences packed end-to-end)
-# Kernel groups 1-3 varlen implementations.  Group 4 varlen kernel is above.
+# Group 3 varlen implementation. Group 4 varlen kernel is above.
 # ============================================================================
-
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_stages=s, num_warps=w)
-        for s in [1, 2, 3]
-        for w in [4, 8]
-    ],
-    key=["CHUNK_SIZE"],
-    restore_value=["ddt_out_ptr"],
-)
-@triton.jit
-def bwd_dadt_cumsum_fused_kernel_varlen(
-    ddA_cs_ptr,         # [B, H, S]
-    ddA_cs_rev_ptr,     # [B, H, S]
-    dA_cs_ptr,          # [B, H, S]
-    dA_cs_rev_ptr,      # [B, H, S]
-    ddt_out_ptr,        # [B, H, S] - output (accumulate)
-    cu_seqlens_ptr,     # [NS+1]
-    state_seq_mapping_ptr,    # [nchunks_global]
-    state_chunk_in_seq_ptr,   # [nchunks_global]
-    stride_batch,
-    stride_head,
-    stride_seq,
-    stride_cu,
-    stride_ssm,
-    stride_scis,
-    S: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
-):
-    """Varlen version of bwd_dadt_cumsum_fused_kernel.
-    Grid: (B, H, nchunks_global).  Each program handles one global chunk slot.
-    """
-    pid_batch = tl.program_id(0)
-    pid_head  = tl.program_id(1)
-    pid_chunk = tl.program_id(2)
-
-    # Decode global chunk → sequence start and local chunk index.
-    curr_seq_ind    = tl.load(state_seq_mapping_ptr  + pid_chunk * stride_ssm)
-    local_chunk_ind = tl.load(state_chunk_in_seq_ptr + pid_chunk * stride_scis)
-    seq_start = tl.load(cu_seqlens_ptr + curr_seq_ind       * stride_cu)
-    seq_end   = tl.load(cu_seqlens_ptr + (curr_seq_ind + 1) * stride_cu)
-
-    chunk_start = seq_start + local_chunk_ind * CHUNK_SIZE
-    offs        = tl.arange(0, CHUNK_SIZE)
-    offs_seq    = chunk_start + offs
-    mask        = (offs_seq < seq_end) & (offs_seq < S)
-
-    base = pid_batch * stride_batch + pid_head * stride_head
-
-    ddA_cs     = tl.load(ddA_cs_ptr     + base + offs_seq * stride_seq, mask=mask, other=0.0)
-    ddA_cs_rev = tl.load(ddA_cs_rev_ptr + base + offs_seq * stride_seq, mask=mask, other=0.0)
-    dA_cs      = tl.load(dA_cs_ptr      + base + offs_seq * stride_seq, mask=mask, other=0.0)
-    dA_cs_rev  = tl.load(dA_cs_rev_ptr  + base + offs_seq * stride_seq, mask=mask, other=0.0)
-
-    # Reverse cumsum contribution from ddA_cs
-    scaled_ddA_cs = tl.exp(dA_cs) * ddA_cs
-    ddt_cs = tl.cumsum(scaled_ddA_cs, axis=0, reverse=True)
-
-    # Forward exclusive cumsum contribution from ddA_cs_rev
-    scaled_ddA_cs_rev = tl.exp(dA_cs_rev) * ddA_cs_rev
-    ddt_cs_rev_inclusive = tl.cumsum(scaled_ddA_cs_rev, axis=0)
-    i = tl.arange(0, CHUNK_SIZE)[:, None]
-    j = tl.arange(0, CHUNK_SIZE)[None, :]
-    S_mat = (i == j + 1)
-    ddt_cs_rev_exclusive = tl.sum(tl.where(S_mat, ddt_cs_rev_inclusive, 0), axis=1)
-
-    ddt_total = ddt_cs + ddt_cs_rev_exclusive
-    tl.store(ddt_out_ptr + base + offs_seq * stride_seq, ddt_total, mask=mask)
-
-
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_stages=s, num_warps=w)
-        for s in [2, 3]
-        for w in [4, 8]
-    ],
-    key=["CHUNK_SIZE"],
-    restore_value=["ddt_out_ptr"],
-)
-@triton.jit
-def bwd_segsum_dadt_kernel_varlen(
-    dSSdA_ptr,          # [B, H, nchunks_global, C, C]
-    SSdA_cs_ptr,        # [B, H, nchunks_global, C, C]
-    ddt_out_ptr,        # [B, H, S] - accumulated output
-    cu_seqlens_ptr,     # [NS+1]
-    state_seq_mapping_ptr,    # [nchunks_global]
-    state_chunk_in_seq_ptr,   # [nchunks_global]
-    stride_dSSdA_batch, stride_dSSdA_head, stride_dSSdA_chunk,
-    stride_dSSdA_row,   stride_dSSdA_col,
-    stride_SSdA_batch,  stride_SSdA_head,  stride_SSdA_chunk,
-    stride_SSdA_row,    stride_SSdA_col,
-    stride_ddt_batch,   stride_ddt_head,   stride_ddt_seq,
-    stride_cu, stride_ssm, stride_scis,
-    S: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
-):
-    """Varlen version of bwd_segsum_dadt_kernel.
-    Grid: (B, H, nchunks_global).
-    """
-    pid_batch = tl.program_id(0)
-    pid_head  = tl.program_id(1)
-    pid_chunk = tl.program_id(2)
-
-    curr_seq_ind    = tl.load(state_seq_mapping_ptr  + pid_chunk * stride_ssm)
-    local_chunk_ind = tl.load(state_chunk_in_seq_ptr + pid_chunk * stride_scis)
-    seq_start = tl.load(cu_seqlens_ptr + curr_seq_ind       * stride_cu)
-    seq_end   = tl.load(cu_seqlens_ptr + (curr_seq_ind + 1) * stride_cu)
-
-    chunk_start = seq_start + local_chunk_ind * CHUNK_SIZE
-    offs_c   = tl.arange(0, CHUNK_SIZE)
-    offs_seq = chunk_start + offs_c
-    mask_seq = (offs_seq < seq_end) & (offs_seq < S)
-
-    dSSdA_off = (pid_batch * stride_dSSdA_batch + pid_head * stride_dSSdA_head +
-                 pid_chunk * stride_dSSdA_chunk)
-    SSdA_off  = (pid_batch * stride_SSdA_batch  + pid_head * stride_SSdA_head  +
-                 pid_chunk * stride_SSdA_chunk)
-    ddt_ptrs = ddt_out_ptr + (pid_batch * stride_ddt_batch +
-                               pid_head  * stride_ddt_head  +
-                               offs_seq  * stride_ddt_seq)
-
-    # NOTE: dSSdA stored as (seq_k x seq_q) – transpose indices match non-varlen version.
-    dSSdA_block = tl.load(dSSdA_off + dSSdA_ptr +
-                          offs_c[:, None] * stride_dSSdA_col +
-                          offs_c[None, :] * stride_dSSdA_row)
-    SSdA_block  = tl.load(SSdA_off  + SSdA_cs_ptr  +
-                           offs_c[:, None] * stride_SSdA_row +
-                           offs_c[None, :] * stride_SSdA_col)
-
-    dSSdA_block = dSSdA_block * tl.exp(SSdA_block)
-    dSSdA_block = tl.cumsum(dSSdA_block, axis=0, reverse=True)
-
-    offs_i = tl.arange(0, CHUNK_SIZE)[:, None]
-    offs_j = tl.arange(0, CHUNK_SIZE)[None, :]
-    SS_mask = offs_i > offs_j
-    dSSdA   = tl.where(SS_mask, dSSdA_block, 0.0)
-
-    ddt_chunk = tl.load(ddt_ptrs, mask=mask_seq, other=0.0)
-    ddt_chunk += tl.sum(dSSdA, axis=1)
-    tl.store(ddt_ptrs, ddt_chunk, mask=mask_seq)
-
 
 @triton.autotune(
     configs=[
@@ -1188,42 +1071,10 @@ def bwd_dadt_fused_triton_varlen(
 
     Returns float32 tensor of shape [B, H, S].
     """
-    B, H, S = ddA_cs.shape
-    nchunks_global, state_seq_mapping, state_chunk_in_seq = _build_varlen_chunk_mapping(
-        cu_seqlens, chunk_size
+    return _dacs_vjp(
+        None, (ddA_cs, ddA_cs_rev, dSSdA), chunk_size,
+        saved=(dA_cs, dA_cs_rev, SSdA), cu_seqlens=cu_seqlens,
     )
-    assert dSSdA.shape == (B, H, nchunks_global, chunk_size, chunk_size), \
-        f"dSSdA shape mismatch: got {dSSdA.shape}, expected {(B, H, nchunks_global, chunk_size, chunk_size)}"
-
-    dadt_out = torch.zeros(B, H, S, device=ddA_cs.device, dtype=torch.float32)
-    grid = (B, H, nchunks_global)
-
-    bwd_dadt_cumsum_fused_kernel_varlen[grid](
-        ddA_cs, ddA_cs_rev, dA_cs, dA_cs_rev, dadt_out,
-        cu_seqlens, state_seq_mapping, state_chunk_in_seq,
-        ddA_cs.stride(0), ddA_cs.stride(1), ddA_cs.stride(2),
-        cu_seqlens.stride(0),
-        state_seq_mapping.stride(0),
-        state_chunk_in_seq.stride(0),
-        S=S,
-        CHUNK_SIZE=chunk_size,
-    )
-
-    bwd_segsum_dadt_kernel_varlen[grid](
-        dSSdA, SSdA, dadt_out,
-        cu_seqlens, state_seq_mapping, state_chunk_in_seq,
-        dSSdA.stride(0), dSSdA.stride(1), dSSdA.stride(2),
-        dSSdA.stride(3), dSSdA.stride(4),
-        SSdA.stride(0),  SSdA.stride(1),  SSdA.stride(2),
-        SSdA.stride(3),  SSdA.stride(4),
-        dadt_out.stride(0), dadt_out.stride(1), dadt_out.stride(2),
-        cu_seqlens.stride(0),
-        state_seq_mapping.stride(0),
-        state_chunk_in_seq.stride(0),
-        S=S,
-        CHUNK_SIZE=chunk_size,
-    )
-    return dadt_out
 
 
 def bwd_dtrap_ddt_triton_varlen(
