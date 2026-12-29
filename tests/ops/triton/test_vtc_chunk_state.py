@@ -1,11 +1,17 @@
 import pytest
 import torch
 
-from mamba_ssm.ops.triton.ssd_chunk_state import _chunk_state_fwd, _chunk_state_vjp, chunk_state
+from mamba_ssm.ops.triton.ssd_chunk_state import (
+    _chunk_state_fwd,
+    _chunk_state_vjp,
+    chunk_state,
+)
 
 
-@pytest.mark.parametrize("packed, mixed", [(False, False), (True, False), (True, True)])
-def test_vtc_chunk_state(packed, mixed, monkeypatch):
+@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed"])
+def test_vtc_chunk_state(mode, monkeypatch):
+    mixed = mode == "mixed"
+    packed = mixed or mode == "packed"
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
     torch.manual_seed(173)
@@ -16,6 +22,9 @@ def test_vtc_chunk_state(packed, mixed, monkeypatch):
         B, x = B.bfloat16(), x.bfloat16()
     dt = torch.rand(2, h, 2, c, device="cuda")
     decay = -(0.01 + dt * 0.1).cumsum(-1)
+    if mode == "flat":
+        # Zero decay puts every pair on the active clamp boundary.
+        decay.zero_()
     if packed:
         # Exercise the forward kernel's clamp beyond the usual decreasing decay.
         decay = torch.randn_like(dt)
