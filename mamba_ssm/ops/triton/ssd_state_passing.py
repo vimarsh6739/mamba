@@ -12,7 +12,7 @@ import vtc
 
 from einops import rearrange
 
-from mamba_ssm.utils.determinism import autotune_configs
+from mamba_ssm.utils.determinism import autotune_configs, use_deterministic_mode
 
 
 @triton.autotune(
@@ -43,11 +43,14 @@ def _state_passing_fwd_kernel(
     HAS_INITSTATES: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    PRIVATE_DECAY: tl.constexpr = False,
 ):
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
     pid_m = tl.program_id(axis=0)
     states_ptr += pid_b * stride_states_batch + pid_h * stride_states_head
+    if PRIVATE_DECAY:
+        dA_cs_ptr += pid_m * tl.num_programs(1) * stride_dA_cs_batch
     dA_cs_ptr += pid_b * stride_dA_cs_batch + pid_h * stride_dA_cs_head
     out_ptr += pid_b * stride_out_batch + pid_h * stride_out_head
     final_states_ptr += pid_b * stride_final_states_batch + pid_h * stride_final_states_head
@@ -138,6 +141,13 @@ def _state_passing_vjp(states, dA_chunk_cumsum, dout, dfinal_states=None,
         dfinal_states = dfinal_states.float().contiguous()
     assert dfinal_states.shape == (batch, nheads, dim)
     dstates = torch.zeros_like(states)
+    # Feature blocks share the same decay. In deterministic mode give
+    # each block its own accumulator, then sum in feature-block order.
+    private = use_deterministic_mode()
+    if private:
+        block = min(cfg.kwargs["BLOCK_SIZE"] for cfg in _state_passing_fwd_kernel.configs)
+        tiles = triton.cdiv(dim, block)
+        dA = dA.repeat(tiles, 1, 1)
     ddA = torch.zeros_like(dA, dtype=torch.float32)
     init = dinit = None
     if initial_states is not None:
@@ -158,8 +168,10 @@ def _state_passing_vjp(states, dA_chunk_cumsum, dout, dfinal_states=None,
             dA.stride(0), dA.stride(2), dA.stride(1),
             *(init.stride() if init is not None else (0, 0, 0)),
             *(seq_idx.stride() if seq_idx is not None else (0, 0)),
-            HAS_INITSTATES=init is not None, HAS_SEQ_IDX=seq_idx is not None,
+            HAS_INITSTATES=init is not None, HAS_SEQ_IDX=seq_idx is not None, PRIVATE_DECAY=private,
         )
+    if private:
+        ddA = ddA.view(tiles, batch, nheads, nchunks).sum(0)
     return dstates, ddA.to(dA.dtype), dinit
 
 
