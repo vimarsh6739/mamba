@@ -1,16 +1,14 @@
 # Copyright (c) 2024, Tri Dao.
 # Based on the Triton LayerNorm tutorial: https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html
-# For the backward pass, we keep weight_grad and bias_grad in registers and accumulate.
-# This backward pass is faster for dimensions up to 8k, but after that it's much slower due to register spilling.
-# The models we train have hidden dim up to 8k anyway (e.g. Llama 70B), so this is fine.
 
-import math
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 
 import triton
 import triton.language as tl
+import vtc
 
 from einops import rearrange
 
@@ -148,124 +146,15 @@ def _layer_norm_fwd(x, weight, bias, eps, z=None, out=None, group_size=None, nor
 
 
 
-@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
-@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
-@triton.heuristics({"RECOMPUTE_OUTPUT": lambda args: args["Y"] is not None})
-@triton.jit
-def _layer_norm_bwd_kernel(
-    X,   # pointer to the input
-    W,   # pointer to the weights
-    B,   # pointer to the biases
-    Z,   # pointer to the other branch
-    Y,   # pointer to the output to be recomputed
-    DY,  # pointer to the output gradient
-    DX,  # pointer to the input gradient
-    DW,  # pointer to the partial sum of weights gradient
-    DB,  # pointer to the partial sum of biases gradient
-    DZ,  # pointer to the other branch
-    Mean,   # pointer to the mean
-    Rstd,   # pointer to the 1/std
-    stride_x_row,  # how much to increase the pointer when moving by 1 row
-    stride_z_row,
-    stride_y_row,
-    stride_dy_row,
-    stride_dx_row,
-    stride_dz_row,
-    stride_dw_row,
-    stride_db_row,
-    M,  # number of rows in X
-    N,  # number of columns in X
-    eps,  # epsilon to avoid division by zero
-    rows_per_program,
-    NORM_BEFORE_GATE: tl.constexpr,
-    IS_RMS_NORM: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_Z: tl.constexpr,
-    RECOMPUTE_OUTPUT: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    # Map the program id to the elements of X, DX, and DY it should compute.
-    row_block_id = tl.program_id(0)
-    group = tl.program_id(1)
-    row_start = row_block_id * rows_per_program
-    cols = tl.arange(0, BLOCK_N)
-    mask = cols < N
-    X += row_start * stride_x_row + group * N
-    if HAS_Z:
-        Z += row_start * stride_z_row + group * N
-        DZ += row_start * stride_dz_row + group * N
-    DY += row_start * stride_dy_row + group * N
-    DX += row_start * stride_dx_row + group * N
-    if RECOMPUTE_OUTPUT:
-        Y += row_start * stride_y_row + group * N
-    if not IS_RMS_NORM:
-        Mean += group * M
-    Rstd += group * M
-    W += group * N
-    w = tl.load(W + cols, mask=mask).to(tl.float32)
-    if (RECOMPUTE_OUTPUT or HAS_Z) and HAS_BIAS:
-        B += group * N
-        b = tl.load(B + cols, mask=mask, other=0.).to(tl.float32)
-    dw = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    if HAS_BIAS:
-        db = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    row_end = min((row_block_id + 1) * rows_per_program, M)
-    for row in range(row_start, row_end):
-        # Load data to SRAM
-        x = tl.load(X + cols, mask=mask, other=0).to(tl.float32)
-        dy = tl.load(DY + cols, mask=mask, other=0).to(tl.float32)
-        if not IS_RMS_NORM:
-            mean = tl.load(Mean + row)
-        if HAS_Z and not NORM_BEFORE_GATE:
-            z = tl.load(Z + cols, mask=mask, other=0.).to(tl.float32)
-            x_og = x
-            x = x_og * z * tl.sigmoid(z)
-        rstd = tl.load(Rstd + row)
-        # Compute dx
-        xhat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd
-        xhat = tl.where(mask, xhat, 0.)
-        if HAS_Z and NORM_BEFORE_GATE:
-            z = tl.load(Z + cols, mask=mask, other=0.).to(tl.float32)
-            z_sigmoid = tl.sigmoid(z)
-            y = xhat * w + b if HAS_BIAS else xhat * w
-            if RECOMPUTE_OUTPUT:
-                tl.store(Y + cols, y * z * z_sigmoid, mask=mask)
-            dz = dy * y * z_sigmoid * (1 + z * (1 - z_sigmoid))
-            tl.store(DZ + cols, dz, mask=mask)
-            dy *= z * z_sigmoid
-        else:
-            if RECOMPUTE_OUTPUT:
-                y = xhat * w + b if HAS_BIAS else xhat * w
-                tl.store(Y + cols, y, mask=mask)
-        wdy = w * dy
-        c1 = tl.sum(xhat * wdy, axis=0) / N
-        if not IS_RMS_NORM:
-            c2 = tl.sum(wdy, axis=0) / N
-            dx = (wdy - (xhat * c1 + c2)) * rstd
-        else:
-            dx = (wdy - xhat * c1) * rstd
-        dw += dy * xhat
-        if HAS_BIAS:
-            db += dy
-        if HAS_Z and not NORM_BEFORE_GATE:
-            z_sigmoid = tl.sigmoid(z)
-            dz = dx * x_og * z_sigmoid * (1 + z * (1 - z_sigmoid))
-            tl.store(DZ + cols, dz, mask=mask)
-            dx *= z * z_sigmoid
-        # Write dx
-        tl.store(DX + cols, dx, mask=mask)
-
-        X += stride_x_row
-        if HAS_Z:
-            Z += stride_z_row
-            DZ += stride_dz_row
-        if RECOMPUTE_OUTPUT:
-            Y += stride_y_row
-        DY += stride_dy_row
-        DX += stride_dx_row
-    tl.store(DW + row_block_id * stride_dw_row + group * N + cols, dw, mask=mask)
-    if HAS_BIAS:
-        tl.store(DB + row_block_id * stride_db_row + group * N + cols, db, mask=mask)
+@lru_cache(None)
+def _gated_vjp(has_bias, has_z, rms):
+    # Supply the two pointer-presence heuristics explicitly for reverse.
+    inputs = ("X", "W") + (("B",) if has_bias else ()) + (("Z",) if has_z else ())
+    return vtc.autodiff(
+        _layer_norm_fwd_1pass_kernel.fn.fn,
+        fast_math=True, zeroed_grad_args=inputs,
+        saved_output_args=("Rstd",) if rms else ("Mean", "Rstd"),
+    )
 
 
 def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=None,
@@ -286,18 +175,25 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
     if bias is not None:
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
-    # allocate output
-    dx = torch.empty_like(x)
+    # A primal and its shadow share indexing. Packed SSD can supply a
+    # different stride for dz, so commit that destination after the VJP.
+    x = x.contiguous()
+    dx = torch.zeros_like(x)
+    dw = torch.zeros_like(weight, dtype=torch.float32)
+    db = torch.zeros_like(bias, dtype=torch.float32) if bias is not None else None
     if dz is not None:
-        assert z is not None
-        assert dz.shape == z.shape
-        assert dz.stride(-1) == 1
-    else:
-        dz = torch.empty_like(z) if z is not None else None
+        assert z is not None and dz.shape == z.shape and dz.stride(-1) == 1
+    if z is not None:
+        z = z.contiguous()
+        grad_z = torch.zeros_like(z)
     if recompute_output:
         if out is None:
             out = torch.empty_like(x)
-        assert out.shape == x.shape
+        assert out.shape == x.shape and out.stride(-1) == 1
+        seed = torch.empty_strided(out.shape, out.stride(), dtype=out.dtype, device=out.device)
+        result = vtc.Duplicated(out, seed.copy_(dy))
+    else:
+        result = vtc.DuplicatedNoNeed.from_seed(dy.contiguous())
 
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -306,32 +202,22 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
-    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
-    # If group size is small (e.g., 64), we're only using 1 warp. So having just 108 programs
-    # would limit the occupancy.
-    nrow_groups = math.ceil(sm_count * math.ceil(4 / num_warps) / ngroups)
-    _dw = torch.empty((nrow_groups, N), dtype=torch.float32, device=weight.device)
-    _db = torch.empty((nrow_groups, N), dtype=torch.float32, device=bias.device) if bias is not None else None
-    rows_per_program = math.ceil(M / nrow_groups)
-    grid = (nrow_groups, ngroups)
+    reverse = _gated_vjp(bias is not None, z is not None, is_rms_norm)
     with torch.cuda.device(x.device.index):
-        _layer_norm_bwd_kernel[grid](x, weight, bias, z, out if recompute_output else None,
-                                     dy, dx, _dw, _db, dz, mean, rstd,
-                                     x.stride(0),
-                                     z.stride(0) if z is not None else 0,
-                                     0 if not recompute_output else out.stride(0),
-                                     dy.stride(0), dx.stride(0),
-                                     dz.stride(0) if dz is not None else 0,
-                                     _dw.stride(0),
-                                     _db.stride(0) if _db is not None else 0,
-                                     M, group_size, eps,
-                                     rows_per_program,
-                                     BLOCK_N=BLOCK_N,
-                                     NORM_BEFORE_GATE=norm_before_gate,
-                                     IS_RMS_NORM=is_rms_norm,
-                                     num_warps=num_warps)
-    dw = _dw.sum(0).to(weight.dtype)
-    db = _db.sum(0).to(bias.dtype) if bias is not None else None
+        reverse[(M, ngroups)](
+            vtc.Duplicated(x, dx), result, vtc.Duplicated(weight, dw),
+            vtc.Duplicated(bias, db) if bias is not None else None,
+            vtc.Duplicated(z, grad_z) if z is not None else None,
+            vtc.Const(mean), vtc.Const(rstd),
+            x.stride(0), out.stride(0) if recompute_output else N, z.stride(0) if z is not None else 0,
+            M, group_size, eps, BLOCK_N=BLOCK_N, HAS_BIAS=bias is not None, HAS_Z=z is not None,
+            NORM_BEFORE_GATE=norm_before_gate, IS_RMS_NORM=is_rms_norm, num_warps=num_warps,
+        )
+    dw = dw.to(weight.dtype)
+    if db is not None:
+        db = db.to(bias.dtype)
+    if z is not None:
+        dz = grad_z if dz is None else dz.copy_(grad_z)
     return (dx, dw, db, dz) if not recompute_output else (dx, dw, db, dz, out)
 
 
