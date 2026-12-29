@@ -6,7 +6,9 @@ from mamba_ssm.ops.triton.layer_norm import layer_norm_fn, layer_norm_linear_fn
 
 
 @pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed"])
-def test_vtc_layer_norm(variant):
+@pytest.mark.parametrize("private", [False, True])
+def test_vtc_layer_norm(variant, private, monkeypatch):
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(42)
     n, d = 21, 113
 
@@ -70,6 +72,10 @@ def test_vtc_layer_norm(variant):
         copies = [v.clone() for v in seeds]
         want = torch.autograd.grad(ref, args, [s.double() for s in seeds], retain_graph=True)
         got = torch.autograd.grad(result, args, seeds, retain_graph=True)
+        if private:
+            for _ in range(3):
+                again = torch.autograd.grad(result, args, seeds, retain_graph=True)
+                assert all(torch.equal(a, b) for a, b in zip(got, again, strict=True))
         for g, expected in zip(got, want, strict=True):
             torch.testing.assert_close(g, expected, atol=2e-5, rtol=1e-5)
         assert all(torch.equal(v, w) for v, w in zip(seeds + args, copies + initial))

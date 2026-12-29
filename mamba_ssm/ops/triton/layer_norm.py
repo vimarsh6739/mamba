@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 import vtc
 
-from mamba_ssm.utils.determinism import autotune_configs
+from mamba_ssm.utils.determinism import autotune_configs, use_deterministic_mode
 
 
 def layer_norm_ref(
@@ -208,6 +208,7 @@ def _layer_norm_fwd_1pass_kernel(
     HAS_X1: tl.constexpr,
     HAS_W1: tl.constexpr,
     HAS_B1: tl.constexpr,
+    AFFINE_ROW_STRIDE: tl.constexpr = 0,
 ):
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
@@ -266,17 +267,18 @@ def _layer_norm_fwd_1pass_kernel(
     tl.store(Rstd + row, rstd)
     # Normalize and apply linear transformation
     mask = cols < N
-    w = tl.load(W + cols, mask=mask).to(tl.float32)
+    affine_cols = cols + row * AFFINE_ROW_STRIDE
+    w = tl.load(W + affine_cols, mask=mask).to(tl.float32)
     if HAS_BIAS:
-        b = tl.load(B + cols, mask=mask).to(tl.float32)
+        b = tl.load(B + affine_cols, mask=mask).to(tl.float32)
     x_hat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd
     y = x_hat * w + b if HAS_BIAS else x_hat * w
     # Write output
     tl.store(Y + cols, y, mask=mask)
     if HAS_W1:
-        w1 = tl.load(W1 + cols, mask=mask).to(tl.float32)
+        w1 = tl.load(W1 + affine_cols, mask=mask).to(tl.float32)
         if HAS_B1:
-            b1 = tl.load(B1 + cols, mask=mask).to(tl.float32)
+            b1 = tl.load(B1 + affine_cols, mask=mask).to(tl.float32)
         y1 = x_hat * w1 + b1 if HAS_B1 else x_hat * w1
         tl.store(Y1 + cols, y1, mask=mask)
 
@@ -442,11 +444,13 @@ def _layer_norm_bwd(
         output = vtc.DuplicatedNoNeed.from_seed(dy.contiguous())
 
     gradients = {}
+    private = use_deterministic_mode()
 
     def bind(name, tensor, shared=False):
         if tensor is None:
             return None
-        tensor = tensor.contiguous()
+        # Only the affine inputs are shared between row programs.
+        tensor = tensor.repeat(M, 1) if shared and private else tensor.contiguous()
         grad = torch.zeros_like(tensor, dtype=torch.float32 if shared else tensor.dtype)
         gradients[name] = grad
         return vtc.Duplicated(tensor, grad)
@@ -467,8 +471,12 @@ def _layer_norm_bwd(
             *args, N, N, N, N, N, N, M, N, eps, dropout_p, is_rms_norm, block,
             residual is not None, dresidual is not None, bias is not None,
             dropout_p > 0.0, False, rowscale is not None, x1 is not None,
-            weight1 is not None, bias1 is not None,
+            weight1 is not None, bias1 is not None, AFFINE_ROW_STRIDE=N if private else 0,
         )
+    if private:
+        for name in ("W", "B", "W1", "B1"):
+            if name in gradients:
+                gradients[name] = gradients[name].sum(0)
     result = (
         gradients["X"], gradients["W"].to(weight.dtype),
         gradients["B"].to(bias.dtype) if bias is not None else None,
