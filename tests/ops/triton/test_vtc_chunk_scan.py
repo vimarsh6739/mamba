@@ -9,7 +9,7 @@ from mamba_ssm.ops.triton.ssd_chunk_scan import (
 )
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short"])
+@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short", "long"])
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
@@ -17,6 +17,9 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     if mode == "short":
         # Cover a gated chunk shorter than the widest reverse K tile.
         c, p, mode = 32, 48, "gate"
+    if mode == "long":
+        # A narrow gated chunk spans several causal K tiles.
+        c, p, n, mode = 128, 64, 64, "bf16"
     mixed = mode == "mixed"
     gated_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mode)
     double_scalars = mode == "double"
@@ -57,6 +60,9 @@ def test_vtc_chunk_scan(mode, monkeypatch):
             D = torch.randn(h, p, device="cuda")
             values += [D.double() if double_scalars else D, rand(t, h, p).to(x.dtype)]
         out = chunk_scan(*(v.requires_grad_() for v in values))
+        if gated_dtype is not None:
+            assert out.dtype == gated_dtype
+            assert out.grad_fn.saved_tensors[0].dtype == torch.float32
     original = [v.clone() for v in values]
     leaves = [v.detach().double().requires_grad_() for v in values]
     if mode == "packed":

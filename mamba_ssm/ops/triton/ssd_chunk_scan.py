@@ -163,8 +163,12 @@ def _chunk_scan_fwd_kernel(
     dA_cumsum_ptrs = dA_cumsum_ptr + offs_k * stride_dA_cs_csize
     K_MAX = chunk_size_limit if not IS_CAUSAL else min((pid_m + 1) * BLOCK_SIZE_M, chunk_size_limit)
     # Index from the base so VTC can widen narrow input gradients to FP32.
-    # Bound VTC scratch. Tail loads and the causal mask still remove invalid terms.
-    for k in range(0, AD_CHUNK if AD_CHUNK else K_MAX, BLOCK_SIZE_K):
+    # Keep a single-tile reverse static. For longer chunks, retain the
+    # causal bound so reverse skips entire tiles above the diagonal.
+    # AD_CHUNK still bounds scratch even for a partial final chunk.
+    if AD_CHUNK:
+        K_MAX = AD_CHUNK if AD_CHUNK <= BLOCK_SIZE_K else min(K_MAX, AD_CHUNK)
+    for k in range(0, K_MAX, BLOCK_SIZE_K):
         cb = tl.load(cb_ptrs + k * stride_cb_csize_k, mask=(offs_m[:, None] < chunk_size) & (offs_k[None, :] < chunk_size - k), other=0.0).to(tl.float32)
         dA_cs_k = tl.load(dA_cumsum_ptrs + k * stride_dA_cs_csize, mask=offs_k < chunk_size - k, other=0.0).to(tl.float32)
         # If there's seq_idx, we already set cb[i, j] = 0 for seq_idx[i] != seq_idx[j].
@@ -1308,7 +1312,9 @@ def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=Non
     # Allocates output.
     out = torch.empty(batch, seqlen, nheads, headdim, device=x.device, dtype=x.dtype)
     if z is not None:
-        out_x = torch.empty(batch, seqlen, nheads, headdim, device=x.device, dtype=x.dtype)
+        # out_x is private state for the gate derivative. Save the FP32
+        # accumulator before multiplying by SiLU and rounding the output.
+        out_x = torch.empty(batch, seqlen, nheads, headdim, device=x.device, dtype=torch.float32)
         assert out_x.stride() == out.stride()
     else:
         out_x = None
