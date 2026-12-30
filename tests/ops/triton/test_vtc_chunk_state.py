@@ -3,12 +3,29 @@ import torch
 
 from mamba_ssm.ops.triton.ssd_chunk_state import (
     _chunk_state_fwd,
+    _chunk_state_reverse_primal,
     _chunk_state_vjp,
+    _prune_state_tiles,
     chunk_state,
 )
 
 
-@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed", "double", "short", "fp16", "bf16"])
+def test_reverse_tiles():
+    configs = _chunk_state_reverse_primal.configs
+
+    def widths(dtype, hdim=64, chunk_size=256):
+        opts = dict(hdim=hdim, dstate=128, chunk_size=chunk_size, x_ptr=torch.empty(0, dtype=dtype))
+        return {cfg.kwargs["BLOCK_SIZE_M"] for cfg in _prune_state_tiles(configs, opts)}
+
+    assert 64 in widths(torch.bfloat16)
+    assert 64 not in widths(torch.float32)
+    assert 64 not in widths(torch.float16, hdim=32)
+    assert 64 not in widths(torch.float16, chunk_size=64)
+
+
+@pytest.mark.parametrize(
+    "mode", ["plain", "flat", "packed", "mixed", "double", "short", "fp16", "bf16", "wide", "pipeline"]
+)
 def test_vtc_chunk_state(mode, monkeypatch):
     mixed = mode == "mixed"
     packed = mixed or mode == "packed"
@@ -23,6 +40,18 @@ def test_vtc_chunk_state(mode, monkeypatch):
     narrow = {"fp16": torch.float16, "bf16": torch.bfloat16, "mixed": torch.bfloat16}.get(mode)
     if mode in ("fp16", "bf16"):
         t, c, d, n = 231, 128, 64, 64
+    if mode in ("wide", "pipeline"):
+        # Check both candidates directly, including masked loads in the last
+        # K tile. Neither correctness check should depend on which tile wins.
+        t, c, d, n = 487, 256, 64, 128
+        narrow = torch.float16 if mode == "wide" else torch.bfloat16
+        width = 32 if mode == "wide" else 64
+        configs = [
+            cfg for cfg in _chunk_state_reverse_primal.configs
+            if cfg.kwargs["BLOCK_SIZE_M"] == 64 and cfg.kwargs["BLOCK_SIZE_N"] == width
+        ]
+        assert len(configs) == 1
+        monkeypatch.setattr(_chunk_state_reverse_primal, "configs", configs)
     B = torch.randn(2, t, 2, n, device="cuda") * 0.2
     x = torch.randn(2, t, h, d, device="cuda")
     if narrow is not None:

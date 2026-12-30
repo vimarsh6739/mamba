@@ -774,6 +774,16 @@ def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_f
     return states
 
 
+def _prune_state_tiles(configs, named_args, **kwargs):
+    # A wide output tile amortizes the two shared gradient updates. Only
+    # pipeline the long reductions that can keep several K tiles in flight.
+    args = {**named_args, **kwargs}
+    narrow = args["x_ptr"].dtype in (torch.float16, torch.bfloat16)
+    if not narrow or args["hdim"] < 64 or args["chunk_size"] < 128:
+        return [cfg for cfg in configs if cfg.kwargs["BLOCK_SIZE_M"] < 64] or configs
+    return [cfg for cfg in configs if cfg.num_stages == 1 or args["dstate"] >= 64] or configs
+
+
 # A full chunk on K saves a forward loop and its tape on short chunks.
 # Keep the output tile small enough for both adjoint dots to fit in registers.
 _chunk_state_reverse_primal = triton.autotune(
@@ -790,9 +800,14 @@ _chunk_state_reverse_primal = triton.autotune(
             (32, 32, 64, 4),
             (32, 32, 64, 8),
             (32, 32, 128, 8),
+            (64, 32, 64, 4),
         )
+    ] + [
+        triton.Config(dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=32),
+                      num_warps=4, num_stages=3),
     ]),
     key=["hdim", "dstate", "chunk_size", "seqlen", "nheads_ngroups_ratio", "HAS_SEQ_IDX", "PRIVATE"],
+    prune_configs_by={"early_config_prune": _prune_state_tiles},
     do_bench=triton.testing.do_bench_cudagraph,
 )(_chunk_state_fwd_kernel.fn)
 
