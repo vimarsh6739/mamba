@@ -5,17 +5,19 @@ import torch.nn.functional as F
 from mamba_ssm.ops.triton.layer_norm import layer_norm_fn, layer_norm_linear_fn
 
 
-@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed"])
+@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed", "double"])
 @pytest.mark.parametrize("private", [False, True])
 def test_vtc_layer_norm(variant, private, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(42)
     n, d = 21, 113
 
-    def rand(*shape, dtype=torch.float32):
+    storage = torch.float64 if variant == "double" else torch.float32
+
+    def rand(*shape, dtype=storage):
         return torch.randn(shape, device="cuda", dtype=dtype, requires_grad=True)
 
-    x = rand(n, d, dtype=torch.float16 if variant == "mixed" else torch.float32)
+    x = rand(n, d, dtype=torch.float16 if variant == "mixed" else storage)
     w, b = rand(d), rand(d)
     args = [x, w, b]
     ref_x = x.double()
@@ -30,7 +32,7 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
             args.extend([mat, bias])
             result = layer_norm_linear_fn(x, w, b, mat, bias, res, prenorm=True)
         else:
-            parallel = variant in ("parallel", "dropout")
+            parallel = variant in ("parallel", "dropout", "double")
             x1, w1, b1 = (rand(n, d), rand(d), rand(d)) if parallel else (None, None, None)
             p = 0.25 if variant == "dropout" else 0.0
             scale = rand(n).detach() if variant == "scale" else None
@@ -63,7 +65,7 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
     ref = [u * w.double() + b.double()]
     if variant == "linear":
         ref = [F.linear(ref[0], mat.double(), bias.double())]
-    if variant in ("parallel", "dropout"):
+    if variant in ("parallel", "dropout", "double"):
         ref.append(u * w1.double() + b1.double())
     if variant != "plain":
         ref.append(ref_x)

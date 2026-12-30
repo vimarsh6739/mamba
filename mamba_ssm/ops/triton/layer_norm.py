@@ -451,7 +451,8 @@ def _layer_norm_bwd(
             return None
         # Only the affine inputs are shared between row programs.
         tensor = tensor.repeat(M, 1) if shared and private else tensor.contiguous()
-        grad = torch.zeros_like(tensor, dtype=torch.float32 if shared else tensor.dtype)
+        dtype = torch.promote_types(tensor.dtype, torch.float32) if shared else tensor.dtype
+        grad = torch.zeros_like(tensor, dtype=dtype)
         gradients[name] = grad
         return vtc.Duplicated(tensor, grad)
 
