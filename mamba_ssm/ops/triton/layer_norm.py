@@ -209,6 +209,7 @@ def _layer_norm_fwd_1pass_kernel(
     HAS_W1: tl.constexpr,
     HAS_B1: tl.constexpr,
     AFFINE_ROW_STRIDE: tl.constexpr = 0,
+    SavedResidual=None,
 ):
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
@@ -253,6 +254,11 @@ def _layer_norm_fwd_1pass_kernel(
     if HAS_RESIDUAL:
         residual = tl.load(RESIDUAL + cols, mask=cols < N, other=0.0).to(tl.float32)
         x += residual
+    if SavedResidual is not None:
+        # Only the primal value is available. Keep differentiating all
+        # branches of the addition, including any dropout or row scaling.
+        saved = tl.load(SavedResidual + row * stride_x_row + cols, mask=cols < N, other=0.)
+        x = vtc.saved_value(x, saved.to(tl.float32))
     if STORE_RESIDUAL_OUT:
         tl.store(RESIDUAL_OUT + cols, x, mask=cols < N)
     if not IS_RMS_NORM:
@@ -429,10 +435,9 @@ def _norm_reverse(inputs, rms):
 def _layer_norm_bwd(
     dy, x, weight, bias, eps, mean, rstd, dresidual=None, dy1=None,
     weight1=None, bias1=None, seeds=None, dropout_p=0.0, rowscale=None,
-    residual=None, x1=None, is_rms_norm=False, recompute_output=False,
+    residual=None, x1=None, is_rms_norm=False, recompute_output=False, saved_residual=None,
 ):
-    # Replay the original branches with the forward dropout seeds. The
-    # accumulated residual alone cannot be used as the original input.
+    # Replay the original branches with the forward dropout seeds.
     M, N = x.shape
     block = triton.next_power_of_2(N)
     assert dy.shape == (M, N)
@@ -473,6 +478,7 @@ def _layer_norm_bwd(
             residual is not None, dresidual is not None, bias is not None,
             dropout_p > 0.0, False, rowscale is not None, x1 is not None,
             weight1 is not None, bias1 is not None, AFFINE_ROW_STRIDE=N if private else 0,
+            SavedResidual=vtc.Const(saved_residual),
         )
     if private:
         for name in ("W", "B", "W1", "B1"):
@@ -552,8 +558,13 @@ class LayerNormFn(torch.autograd.Function):
             is_rms_norm=is_rms_norm,
             return_dropout_mask=return_dropout_mask,
         )
+        # A narrow residual rounds the FP32 value used by normalization.
+        # Only retain an exact sum already returned by the prenorm path.
+        save = (prenorm and (residual is not None or x1 is not None)
+                and residual_out.dtype in (torch.float32, torch.float64))
         ctx.save_for_backward(
-            x, residual, x1, weight, bias, weight1, bias1, rowscale, seeds, mean, rstd
+            x, residual, x1, weight, bias, weight1, bias1, rowscale, seeds, mean, rstd,
+            residual_out if save else None,
         )
         ctx.x_shape_og = x_shape_og
         ctx.eps = eps
@@ -587,7 +598,7 @@ class LayerNormFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy, *args):
-        x, residual, x1, weight, bias, weight1, bias1, rowscale, seeds, mean, rstd = ctx.saved_tensors
+        x, residual, x1, weight, bias, weight1, bias1, rowscale, seeds, mean, rstd, saved = ctx.saved_tensors
         dy = dy.reshape(-1, dy.shape[-1])
         if dy.stride(-1) != 1:
             dy = dy.contiguous()
@@ -626,6 +637,7 @@ class LayerNormFn(torch.autograd.Function):
             residual,
             x1,
             ctx.is_rms_norm,
+            saved_residual=saved,
         )
         return (
             dx.reshape(ctx.x_shape_og),

@@ -98,3 +98,24 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
         for g, expected in zip(got, want, strict=True):
             torch.testing.assert_close(g, expected, atol=2e-5, rtol=1e-5)
         assert all(torch.equal(v, w) for v, w in zip(seeds + args, copies + initial))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_prenorm_saved_sum(dtype):
+    torch.manual_seed(71)
+    x = torch.randn(33, 129, device="cuda", requires_grad=True)
+    w = torch.randn(129, device="cuda", requires_grad=True)
+    residual = torch.randn_like(x, dtype=dtype, requires_grad=True)
+    y, summed = layer_norm_fn(x, w, None, residual=residual, prenorm=True, eps=1e-5)
+    # Only the FP32 stored sum is the exact input to normalization.
+    saved = [t for t in y.grad_fn.saved_tensors if t is not None]
+    assert any(t.data_ptr() == summed.data_ptr() for t in saved) == (dtype == torch.float32)
+    ref = F.layer_norm(x.double() + residual.double(), (129,), w.double(), eps=1e-5)
+    dy = torch.randn_like(y)
+    want = torch.autograd.grad(ref, (x, w, residual), dy.double())
+    got = torch.autograd.grad(y, (x, w, residual), dy)
+    for a, expected in zip(got, want, strict=True):
+        if a.dtype == torch.float32:
+            torch.testing.assert_close(a, expected, atol=2e-5, rtol=1e-5)
+        else:
+            torch.testing.assert_close(a, expected)
