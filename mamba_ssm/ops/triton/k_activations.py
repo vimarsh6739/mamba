@@ -35,7 +35,12 @@ def _swiglu_fwd_kernel(
     row = tl.program_id(0)
     start_col = tl.program_id(1) * BLOCK_N
     X += row * stride_x_row
-    Y += row * stride_y_row
+    # In reverse, bind both halves through the full contiguous allocation
+    # so VTC can prove that the two sets of gradient columns are disjoint.
+    if Y is None:
+        Y = X + ncols
+    else:
+        Y += row * stride_y_row
     OUT += row * stride_out_row
     cols = start_col + tl.arange(0, BLOCK_N)
     x = tl.load(X + cols, mask=cols < ncols, other=0.).to(tl.float32)
@@ -63,8 +68,19 @@ def _swiglu_fwd(xy, out=None):
     return out.reshape(*batch_shape, out.shape[-1])
 
 
+_swiglu_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config({"BLOCK_N": n}, num_warps=w, num_stages=1)
+        for n, w in ((64, 1), (128, 2), (256, 2), (256, 4), (256, 8),
+                     (512, 4), (512, 8), (1024, 8))
+    ]),
+    key=["ncols"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_swiglu_fwd_kernel.fn)
+
+
 _swiglu_vjp = vtc.autodiff(
-    _swiglu_fwd_kernel, fast_math=True, zeroed_grad_args=("X", "Y")
+    _swiglu_reverse_primal, fast_math=True, zeroed_grad_args=("X",)
 )
 
 
@@ -80,7 +96,6 @@ def _swiglu_bwd(xy, dout, dxy=None, recompute_output=False, out=None):
         dxy = dxy.reshape(-1, dxy.shape[-1])
         assert dxy.shape == xy.shape and dxy.stride(-1) == 1
     grad = torch.zeros_like(xy)
-    dx, dy = grad.chunk(2, dim=-1)
     if recompute_output:
         if out is None:
             out = torch.empty_like(x)
@@ -97,7 +112,7 @@ def _swiglu_bwd(xy, dout, dxy=None, recompute_output=False, out=None):
     M, N = x.shape
     grid = lambda META: (M, triton.cdiv(N, META['BLOCK_N']))
     with torch.cuda.device(x.device.index):
-        _swiglu_vjp[grid](vtc.Duplicated(x, dx), vtc.Duplicated(y, dy), result,
+        _swiglu_vjp[grid](vtc.Duplicated(xy, grad), None, result,
                           x.stride(0), y.stride(0), stride, N)
     if dxy is None:
         dxy = grad

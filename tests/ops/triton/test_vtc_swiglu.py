@@ -32,3 +32,15 @@ def test_swiglu_vjp(dtype):
         assert torch.equal(g, seed) and torch.equal(xy, original)
         if not g.count_nonzero():
             assert not grad.count_nonzero() and not got.count_nonzero()
+
+
+def test_packed_swiglu_multiple_tiles():
+    # The second derivative half starts at N, even on the last partial tile.
+    torch.manual_seed(56)
+    xy = torch.randn(17, 2 * 1153, device="cuda")
+    ref = xy.double().requires_grad_()
+    x, y = ref.chunk(2, -1)
+    seed = torch.randn_like(xy[:, :1153])
+    (want,) = torch.autograd.grad(F.silu(x) * y, ref, seed.double())
+    got = _swiglu_bwd(xy, seed)
+    torch.testing.assert_close(got.double(), want, rtol=2e-6, atol=2e-6)
