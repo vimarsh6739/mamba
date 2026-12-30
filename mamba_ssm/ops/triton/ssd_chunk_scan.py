@@ -1481,10 +1481,13 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
     values = tuple(t.contiguous() if t is not None else None
                    for t in (cb, x, dt, dA_cumsum, C, states, D, z))
     cb, x, dt, dA, C, states, D, z = values
+    # Every gate element is loaded once by a single program. Its full
+    # pullback is computed in FP32 and can be rounded once at the store.
+    # Keep the wide accumulation buffers for the shared inputs.
     grads = tuple(
         torch.zeros_like(t, dtype=torch.promote_types(t.dtype, torch.float32)) if t is not None else None
-        for t in values
-    )
+        for t in values[:-1]
+    ) + (torch.zeros_like(z) if z is not None else None,)
     acb, ax, adt, ada, aC, astates, aD, az = (
         vtc.Duplicated(t, g) if t is not None else None for t, g in zip(values, grads)
     )

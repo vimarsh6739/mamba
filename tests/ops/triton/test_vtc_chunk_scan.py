@@ -187,6 +187,15 @@ def test_vtc_chunk_scan(mode, monkeypatch):
                 assert torch.equal(history, saved)
         else:
             grads = torch.autograd.grad(out, values, seed, retain_graph=True)
+            if narrow is not None and mode == "gate":
+                # Autograd casts results to the input type. Check the
+                # actual destination types of the generated VJP as well.
+                out_x, _, _, cb, *_ = out.grad_fn.saved_tensors
+                direct = _chunk_scan_vjp(cb, x, dt, logs, C, states, seed, D=values[-2], z=values[-1],
+                                         out_x=out_x, history=history)
+                assert all(buf.dtype == torch.float32 for buf in direct[:-1])
+                assert direct[-1].dtype == narrow
+                assert torch.equal(direct[-1], grads[-1])
             if private:
                 again = torch.autograd.grad(out, values, seed, retain_graph=True)
                 assert all(torch.equal(u, v) for u, v in zip(grads, again, strict=True))
