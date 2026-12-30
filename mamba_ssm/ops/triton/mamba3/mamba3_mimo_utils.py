@@ -415,7 +415,9 @@ def _dacs_vjp(da, seeds, chunk_size, *, saved=None, cu_seqlens=None):
         assert da.shape == seeds[0].shape
         da = da.contiguous()
         bases = (None, None, None)
-    dadt = torch.zeros_like(da, dtype=torch.float32)
+    # The public consumers accept FP64 log buffers but return FP32 dADT.
+    # VTC can widen a narrow input's shadow, never narrow a double one.
+    dadt = torch.zeros_like(da, dtype=torch.promote_types(da.dtype, torch.float32))
     prefix, suffix, segments = (g.contiguous() for g in seeds)
     with torch.cuda.device(da.device.index):
         reverse[(batch, heads, chunks)](
@@ -425,7 +427,7 @@ def _dacs_vjp(da, seeds, chunk_size, *, saved=None, cu_seqlens=None):
             *da.stride(), *prefix.stride(), *suffix.stride(), *segments.stride(),
             *strides, *sizes, *bases,
         )
-    return dadt
+    return dadt.float() if saved is not None else dadt
 
 
 def bwd_dadt_fused_triton(

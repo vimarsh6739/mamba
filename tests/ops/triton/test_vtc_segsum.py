@@ -31,19 +31,22 @@ def verify(x, logs, refs, reverse, leaf, consumer):
         copies = [v.clone() for v in seeds]
         (want,) = torch.autograd.grad(refs, leaf, [v.double() for v in seeds], retain_graph=True)
         actual = reverse(*seeds)
+        assert actual.dtype == (torch.float32 if consumer else x.dtype)
         torch.testing.assert_close(actual.double(), want, atol=8e-6, rtol=4e-6)
         for after, before in zip((x, *logs, *seeds), original + copies, strict=True):
             assert torch.equal(after, before)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("consumer", [True, False])
-def test_segsum(consumer):
+def test_segsum(consumer, dtype):
     torch.manual_seed(73)
     c = 32
     # The fused API consumes valid non-positive SSM log increments.
     # Test the raw log outputs separately on both sides of the clip.
     x = -torch.rand(2, 3, 64, device="cuda") * 0.1 if consumer else torch.randn(2, 3, 59, device="cuda") * 0.1
-    leaf = x.double().requires_grad_()
+    x = x.to(dtype)
+    leaf = x.detach().double().requires_grad_()
     refs = reference(leaf, c)
     logs = ops.compute_dacs_segsum_triton(x, c)
 
@@ -55,16 +58,18 @@ def test_segsum(consumer):
     verify(x, logs, refs, reverse, leaf, consumer)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("consumer", [True, False])
 @pytest.mark.parametrize("bounds", [[0, 13, 45, 68, 73], [0, 1, 2, 18, 34]])
-def test_packed_segsum(consumer, bounds):
+def test_packed_segsum(consumer, bounds, dtype):
     # Include consecutive one-token sequences and exact multiples of the tile.
     c = 16
     torch.manual_seed(755)
     cu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
     n = bounds[-1]
     x = -torch.rand(1, 3, n, device="cuda") * 0.1 if consumer else torch.randn(1, 3, n, device="cuda") * 0.1
-    leaf = x.double().requires_grad_()
+    x = x.to(dtype)
+    leaf = x.detach().double().requires_grad_()
     prefix, suffix = [], []
     matrix = leaf.new_zeros(1, 3, n // c + len(bounds) - 1, c, c)
     for i, (start, end) in enumerate(itertools.pairwise(bounds)):
