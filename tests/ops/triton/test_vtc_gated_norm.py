@@ -89,3 +89,30 @@ def test_gated_packed_outputs(rms, before, bias_enabled, private, dtype, monkeyp
                 torch.testing.assert_close(got.double(), want, atol=5e-6, rtol=5e-6)
         assert torch.equal(seed, g)
         assert all(torch.equal(v, orig) for v, orig in zip(saved, originals))
+
+
+def test_gated_unrolled_partials(monkeypatch):
+    import triton
+    from mamba_ssm.ops.triton.layernorm_gated import _gated_reverse_primal
+
+    # Multiple blocks contribute to each partial. Mask the last column
+    # of every group and force an unrolled tile even on a cold cache.
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "0")
+    config = triton.Config({"BLOCK_M": 4}, num_warps=1, num_stages=1)
+    monkeypatch.setattr(_gated_reverse_primal, "configs", [config])
+    torch.manual_seed(237)
+    m, groups, width = 1024, 8, 63
+    x, z = torch.randn(2, m, groups * width, device="cuda").unbind()
+    w, b = torch.randn(2, x.shape[-1], device="cuda").unbind()
+    opts = dict(group_size=width, norm_before_gate=False, is_rms_norm=True)
+    y, mean, rstd = _layer_norm_fwd(x, w, b, 1e-5, z, **opts)
+    dy = torch.randn_like(y)
+    got = _layer_norm_bwd(dy, x, w, b, 1e-5, mean, rstd, z, **opts)
+    leaves = [t.double().requires_grad_() for t in (x, w, b, z)]
+    u, weight, bias, gate = leaves
+    u = (u * F.silu(gate)).reshape(m, groups, width)
+    u = u * (u.square().mean(-1, keepdim=True) + 1e-5).rsqrt()
+    ref = u.reshape_as(x) * weight + bias
+    want = torch.autograd.grad(ref, leaves, dy.double())
+    for a, expected in zip(got, want, strict=True):
+        torch.testing.assert_close(a.double(), expected, atol=5e-5, rtol=1e-5)

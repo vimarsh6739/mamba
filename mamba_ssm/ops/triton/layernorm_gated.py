@@ -10,7 +10,8 @@ import triton
 import triton.language as tl
 import vtc
 
-from mamba_ssm.utils.determinism import use_deterministic_mode
+from mamba_ssm.utils.determinism import autotune_configs, use_deterministic_mode
+from mamba_ssm.ops.triton.norm_tuning import prune_norm_tiles
 
 from einops import rearrange
 
@@ -62,48 +63,48 @@ def _layer_norm_fwd_1pass_kernel(
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
     AFFINE_ROW_STRIDE: tl.constexpr = 0,
+    AFFINE_PARTIALS: tl.constexpr = 0,
+    BLOCK_M: tl.constexpr = 1,
+    DETERMINISTIC: tl.constexpr = False,
 ):
-    # Map the program id to the row of X and Y it should compute.
-    row = tl.program_id(0)
+    block = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < N
     group = tl.program_id(1)
-    X += row * stride_x_row + group * N
-    Y += row * stride_y_row + group * N
-    if HAS_Z:
-        Z += row * stride_z_row + group * N
     if not IS_RMS_NORM:
         Mean += group * M
     Rstd += group * M
-    W += group * N + row * AFFINE_ROW_STRIDE
+    # One affine load per block lets the VJP combine the row contributions
+    # before updating its partial. Forward still processes a single row.
+    index = block % AFFINE_PARTIALS if AFFINE_PARTIALS else block
+    affine_cols = cols + index * AFFINE_ROW_STRIDE + group * N
+    w = tl.load(W + affine_cols, mask=mask).to(tl.float32)
     if HAS_BIAS:
-        B += group * N + row * AFFINE_ROW_STRIDE
-    # Compute mean and variance
-    cols = tl.arange(0, BLOCK_N)
-    x = tl.load(X + cols, mask=cols < N, other=0.).to(tl.float32)
-    if HAS_Z and not NORM_BEFORE_GATE:
-        z = tl.load(Z + cols, mask=cols < N).to(tl.float32)
-        x *= z * tl.sigmoid(z)
-    if not IS_RMS_NORM:
-        mean = tl.sum(x, axis=0) / N
-        tl.store(Mean + row, mean)
-        xbar = tl.where(cols < N, x - mean, 0.)
-        var = tl.sum(xbar * xbar, axis=0) / N
-    else:
-        xbar = tl.where(cols < N, x, 0.)
-        var = tl.sum(xbar * xbar, axis=0) / N
-    rstd = 1 / tl.sqrt(var + eps)
-    tl.store(Rstd + row, rstd)
-    # Normalize and apply linear transformation
-    mask = cols < N
-    w = tl.load(W + cols, mask=mask).to(tl.float32)
-    if HAS_BIAS:
-        b = tl.load(B + cols, mask=mask).to(tl.float32)
-    x_hat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd
-    y = x_hat * w + b if HAS_BIAS else x_hat * w
-    if HAS_Z and NORM_BEFORE_GATE:
-        z = tl.load(Z + cols, mask=mask).to(tl.float32)
-        y *= z * tl.sigmoid(z)
-    # Write output
-    tl.store(Y + cols, y, mask=mask)
+        b = tl.load(B + affine_cols, mask=mask).to(tl.float32)
+    for i in tl.static_range(BLOCK_M):
+        row = block * BLOCK_M + i
+        # Compute mean and variance
+        x = tl.load(X + row * stride_x_row + group * N + cols, mask=mask, other=0.).to(tl.float32)
+        if HAS_Z and not NORM_BEFORE_GATE:
+            z = tl.load(Z + row * stride_z_row + group * N + cols, mask=mask).to(tl.float32)
+            x *= z * tl.sigmoid(z)
+        if not IS_RMS_NORM:
+            mean = tl.sum(x, axis=0) / N
+            tl.store(Mean + row, mean)
+            xbar = tl.where(mask, x - mean, 0.)
+            var = tl.sum(xbar * xbar, axis=0) / N
+        else:
+            xbar = tl.where(mask, x, 0.)
+            var = tl.sum(xbar * xbar, axis=0) / N
+        rstd = 1 / tl.sqrt(var + eps)
+        tl.store(Rstd + row, rstd)
+        x_hat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd
+        y = x_hat * w + b if HAS_BIAS else x_hat * w
+        if HAS_Z and NORM_BEFORE_GATE:
+            z = tl.load(Z + row * stride_z_row + group * N + cols, mask=mask).to(tl.float32)
+            y *= z * tl.sigmoid(z)
+        # Write output
+        tl.store(Y + row * stride_y_row + group * N + cols, y, mask=mask)
 
 
 def _layer_norm_fwd(x, weight, bias, eps, z=None, out=None, group_size=None, norm_before_gate=True, is_rms_norm=False):
@@ -148,13 +149,25 @@ def _layer_norm_fwd(x, weight, bias, eps, z=None, out=None, group_size=None, nor
     return out, mean, rstd
 
 
+_gated_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config({"BLOCK_M": m}, num_warps=w, num_stages=1)
+        for m, w in ((1, 1), (1, 2), (1, 4), (1, 8), (2, 1), (2, 4),
+                     (4, 1), (4, 2), (4, 4), (8, 1), (8, 4))
+    ]),
+    key=["M", "N", "HAS_BIAS", "HAS_Z", "NORM_BEFORE_GATE", "IS_RMS_NORM",
+         "AFFINE_ROW_STRIDE", "AFFINE_PARTIALS", "DETERMINISTIC"],
+    prune_configs_by={"early_config_prune": prune_norm_tiles},
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_layer_norm_fwd_1pass_kernel.fn.fn)
+
 
 @lru_cache(None)
 def _gated_vjp(has_bias, has_z, rms):
     # Supply the two pointer-presence heuristics explicitly for reverse.
     inputs = ("X", "W") + (("B",) if has_bias else ()) + (("Z",) if has_z else ())
     return vtc.autodiff(
-        _layer_norm_fwd_1pass_kernel.fn.fn,
+        _gated_reverse_primal,
         fast_math=True, zeroed_grad_args=inputs,
         saved_output_args=("Rstd",) if rms else ("Mean", "Rstd"),
     )
@@ -182,13 +195,19 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
     # different stride for dz, so commit that destination after the VJP.
     x = x.contiguous()
     dx = torch.zeros_like(x)
-    # Replicate the affine inputs only when a fixed reduction order is
-    # requested. The ordinary backward accumulates across rows directly.
+    # Use the same bound on partial gradient rows as the handwritten
+    # backward. A primal and its shadow must use identical offsets, so
+    # each partial gets the same affine parameters. Deterministic mode
+    # reserves a slot for every row, avoiding cross-program accumulation.
+    block = triton.next_power_of_2(group_size)
+    warps = min(max(block // 256, 1), 8)
+    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    groups = triton.cdiv(sms * triton.cdiv(4, warps), ngroups)
     private = use_deterministic_mode()
-    if private:
-        weight = weight.repeat(M, 1)
-        if bias is not None:
-            bias = bias.repeat(M, 1)
+    partials = M if private else min(M, groups)
+    weight = weight.repeat(partials, 1)
+    if bias is not None:
+        bias = bias.repeat(partials, 1)
     # Widen narrow affine adjoints without narrowing double parameters.
     dw = torch.zeros_like(weight, dtype=torch.promote_types(weight.dtype, torch.float32))
     db = torch.zeros_like(bias, dtype=torch.promote_types(bias.dtype, torch.float32)) if bias is not None else None
@@ -206,31 +225,25 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
     else:
         result = vtc.DuplicatedNoNeed.from_seed(dy.contiguous())
 
-    # Less than 64KB per feature: enqueue fused kernel
-    MAX_FUSED_SIZE = 65536 // x.element_size()
-    BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
-    if group_size > BLOCK_N:
+    if block > 65536 // x.element_size():
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    # heuristics for number of warps
-    num_warps = min(max(BLOCK_N // 256, 1), 8)
+    grid = lambda meta: (M // meta["BLOCK_M"], ngroups)
     reverse = _gated_vjp(bias is not None, z is not None, is_rms_norm)
     with torch.cuda.device(x.device.index):
-        reverse[(M, ngroups)](
-            vtc.Duplicated(x, dx), result, vtc.Duplicated(weight, dw),
-            vtc.Duplicated(bias, db) if bias is not None else None,
+        reverse[grid](
+            vtc.Duplicated(x, dx), result,
+            vtc.Duplicated(weight.view(-1, group_size), dw.view(-1, group_size)),
+            vtc.Duplicated(bias.view(-1, group_size), db.view(-1, group_size)) if bias is not None else None,
             vtc.Duplicated(z, grad_z) if z is not None else None,
             vtc.Const(mean), vtc.Const(rstd),
             x.stride(0), out.stride(0) if recompute_output else N, z.stride(0) if z is not None else 0,
-            M, group_size, eps, BLOCK_N=BLOCK_N, HAS_BIAS=bias is not None, HAS_Z=z is not None,
-            NORM_BEFORE_GATE=norm_before_gate, IS_RMS_NORM=is_rms_norm, num_warps=num_warps,
-            AFFINE_ROW_STRIDE=N if private else 0,
+            M, group_size, eps, BLOCK_N=block, HAS_BIAS=bias is not None, HAS_Z=z is not None,
+            NORM_BEFORE_GATE=norm_before_gate, IS_RMS_NORM=is_rms_norm,
+            AFFINE_ROW_STRIDE=N, AFFINE_PARTIALS=partials if partials < M else 0, DETERMINISTIC=private,
         )
-    if private:
-        dw = dw.sum(0)
-        db = db.sum(0) if db is not None else None
-    dw = dw.to(weight.dtype)
+    dw = dw.sum(0).to(weight.dtype)
     if db is not None:
-        db = db.to(bias.dtype)
+        db = db.sum(0).to(bias.dtype)
     if z is not None:
         dz = grad_z if dz is None else dz.copy_(grad_z)
     return (dx, dw, db, dz) if not recompute_output else (dx, dw, db, dz, out)
