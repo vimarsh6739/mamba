@@ -114,6 +114,37 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
         assert all(torch.equal(v, w) for v, w in zip(seeds + args, copies + initial))
 
 
+@pytest.mark.parametrize("rms", [False, True])
+def test_two_warp_norm_partials(rms, monkeypatch):
+    from mamba_ssm.ops.triton.layer_norm import _norm_reverse, _norm_reverse_primal
+
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "0")
+    configs = [c for c in _norm_reverse_primal.configs if c.kwargs["BLOCK_M"] == 4 and c.num_warps == 2]
+    assert len(configs) == 1
+    monkeypatch.setattr(_norm_reverse_primal, "configs", configs)
+    reverse = _norm_reverse(("X", "W") if rms else ("X", "W", "B"), rms)
+    monkeypatch.setattr(reverse, "cache", {})
+    torch.manual_seed(171)
+    # Multiple programs update the affine partials, with a masked tail.
+    x = torch.randn(1024, 2039, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w, b = [torch.randn(x.shape[1], device="cuda", requires_grad=True) for _ in range(2)]
+    y = layer_norm_fn(x, w, None if rms else b, is_rms_norm=rms, eps=1e-5)
+    u = x.double()
+    if not rms:
+        u = u - u.mean(-1, keepdim=True)
+    ref = u * (u.square().mean(-1, keepdim=True) + 1e-5).rsqrt() * w
+    if not rms:
+        ref = ref + b
+    args = (x, w) if rms else (x, w, b)
+    dy = torch.randn_like(y)
+    got = torch.autograd.grad(y, args, dy)
+    want = torch.autograd.grad(ref, args, dy.double())
+    assert reverse.best_config == configs[0]
+    for a, expected in zip(got, want, strict=True):
+        rtol = 1e-2 if a.dtype == torch.bfloat16 else 1e-5
+        torch.testing.assert_close(a.float(), expected.float(), atol=5e-5, rtol=rtol)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_parallel_shared_argument(dtype):
     # The same tensor can occupy two argument slots. Autograd must add
