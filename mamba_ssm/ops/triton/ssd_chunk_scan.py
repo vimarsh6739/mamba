@@ -90,7 +90,7 @@ def _chunk_scan_fwd_kernel(
     # A narrow gated scan can stall CUDA 12.9 ptxas during reverse
     # compilation. Use IEEE products in this replay only. The original
     # casts of scaled CB and previous states still round the operands
-    # before promotion. The forward and autotune search are unchanged.
+    # before promotion. The forward pass is unchanged.
     REPLAY_FP32: tl.constexpr = AD_CHUNK > 0 and HAS_Z and x_ptr.dtype.element_ty != tl.float32
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
@@ -1341,6 +1341,30 @@ def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=Non
     return out, out_x
 
 
+# The causal and history products need several tiles in reverse. Keep
+# both output axes small and try covering the whole short chunk on K.
+_scan_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=n, BLOCK_SIZE_K=k),
+                      num_warps=w, num_stages=1)
+        for m, n, k, w in (
+            (16, 16, 16, 2),
+            (16, 16, 32, 2),
+            (16, 16, 32, 4),
+            (16, 16, 64, 4),
+            (16, 32, 16, 2),
+            (16, 32, 32, 2),
+            (16, 32, 64, 4),
+            (32, 16, 64, 8),
+            (32, 32, 32, 8),
+        )
+    ]),
+    key=["chunk_size", "hdim", "dstate", "seqlen", "nheads_ngroups_ratio",
+         "IS_CAUSAL", "HAS_D", "D_HAS_HDIM", "HAS_Z", "HAS_SEQ_IDX", "PRIVATE"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_chunk_scan_fwd_kernel.fn)
+
+
 @lru_cache(None)
 def _scan_reverse(has_d, has_z):
     names = ("cb_ptr", "x_ptr", "dt_ptr", "dA_cumsum_ptr", "C_ptr", "prev_states_ptr")
@@ -1349,7 +1373,7 @@ def _scan_reverse(has_d, has_z):
     if has_z:
         names += ("z_ptr",)
     return vtc.autodiff(
-        _chunk_scan_fwd_kernel, fast_math=True, zeroed_grad_args=names,
+        _scan_reverse_primal, fast_math=True, zeroed_grad_args=names,
     )
 
 
@@ -1373,7 +1397,7 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
     private = use_deterministic_mode()
     ratio = nheads // ngroups
     if private:
-        m, n = tile_bounds(_chunk_scan_fwd_kernel, chunk_size, headdim)
+        m, n = tile_bounds(_scan_reverse_primal, chunk_size, headdim)
         cb, C = repeat_input(cb, n, ratio), repeat_input(C, n, ratio)
         x, states = repeat_input(x, m), repeat_input(states, m)
         dt, dA_cumsum = repeat_input(dt, m * n), repeat_input(dA_cumsum, m * n)

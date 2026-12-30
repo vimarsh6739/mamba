@@ -9,11 +9,14 @@ from mamba_ssm.ops.triton.ssd_chunk_scan import (
 )
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double"])
+@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short"])
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
     c, h, g, p, n = 64, 4, 2, 32, 32
+    if mode == "short":
+        # Cover a gated chunk shorter than the widest reverse K tile.
+        c, p, mode = 32, 48, "gate"
     mixed = mode == "mixed"
     gated_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mode)
     double_scalars = mode == "double"
