@@ -30,23 +30,35 @@ def _swiglu_fwd_kernel(
     stride_out_row,
     ncols,
     BLOCK_N: tl.constexpr,
+    FLAT_WIDTH: tl.constexpr = 0,
+    rows=0,
 ):
-    # Map the program id to the row of X and Y it should compute.
-    row = tl.program_id(0)
-    start_col = tl.program_id(1) * BLOCK_N
-    X += row * stride_x_row
-    # In reverse, bind both halves through the full contiguous allocation
-    # so VTC can prove that the two sets of gradient columns are disjoint.
-    if Y is None:
-        Y = X + ncols
+    if FLAT_WIDTH:
+        # A block can span several packed rows. Skip the second half of
+        # every completed input row when mapping an output lane back to X.
+        index = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        offset = index + (index // FLAT_WIDTH) * FLAT_WIDTH
+        xp = X + offset
+        yp = xp + FLAT_WIDTH
+        op = OUT + index
+        valid = index < rows * FLAT_WIDTH
     else:
-        Y += row * stride_y_row
-    OUT += row * stride_out_row
-    cols = start_col + tl.arange(0, BLOCK_N)
-    x = tl.load(X + cols, mask=cols < ncols, other=0.).to(tl.float32)
-    y = tl.load(Y + cols, mask=cols < ncols, other=0.).to(tl.float32)
+        row = tl.program_id(0)
+        cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        X += row * stride_x_row
+        # In reverse, use one allocation for both disjoint sets of columns.
+        if Y is None:
+            Y = X + ncols
+        else:
+            Y += row * stride_y_row
+        xp = X + cols
+        yp = Y + cols
+        op = OUT + row * stride_out_row + cols
+        valid = cols < ncols
+    x = tl.load(xp, mask=valid, other=0.).to(tl.float32)
+    y = tl.load(yp, mask=valid, other=0.).to(tl.float32)
     out = x * tl.sigmoid(x) * y
-    tl.store(OUT + cols, out, mask=cols < ncols)
+    tl.store(op, out, mask=valid)
 
 
 def _swiglu_fwd(xy, out=None):
@@ -71,10 +83,10 @@ def _swiglu_fwd(xy, out=None):
 _swiglu_reverse_primal = triton.autotune(
     configs=autotune_configs([
         triton.Config({"BLOCK_N": n}, num_warps=w, num_stages=1)
-        for n, w in ((64, 1), (128, 2), (256, 2), (256, 4), (256, 8),
+        for n, w in ((64, 1), (128, 2), (128, 4), (256, 2), (256, 4), (256, 8),
                      (512, 4), (512, 8), (1024, 8))
     ]),
-    key=["ncols"],
+    key=["ncols", "FLAT_WIDTH"],
     do_bench=triton.testing.do_bench_cudagraph,
 )(_swiglu_fwd_kernel.fn)
 
@@ -110,10 +122,14 @@ def _swiglu_bwd(xy, dout, dxy=None, recompute_output=False, out=None):
         result = vtc.DuplicatedNoNeed.from_seed(dout.contiguous())
         stride = x.shape[1]
     M, N = x.shape
-    grid = lambda META: (M, triton.cdiv(N, META['BLOCK_N']))
+    flat = N % 32 != 0 and stride == N and xy.numel() < 2**31
+    if flat:
+        grid = lambda META: (triton.cdiv(M * N, META["BLOCK_N"]),)
+    else:
+        grid = lambda META: (M, triton.cdiv(N, META["BLOCK_N"]))
     with torch.cuda.device(x.device.index):
         _swiglu_vjp[grid](vtc.Duplicated(xy, grad), None, result,
-                          x.stride(0), y.stride(0), stride, N)
+                          x.stride(0), y.stride(0), stride, N, FLAT_WIDTH=N if flat else 0, rows=M)
     if dxy is None:
         dxy = grad
     else:
