@@ -10,17 +10,22 @@ from mamba_ssm.ops.triton.ssd_bmm import (
 )
 
 
-@pytest.mark.parametrize("grouped, private", [(False, False), (True, False), (True, True)])
-def test_bmm_chunk(grouped, private, monkeypatch):
+@pytest.mark.parametrize(
+    "grouped, private, double_a",
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+)
+def test_bmm_chunk(grouped, private, double_a, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(313)
     c, t, d = (128, 231, 48) if private else (64, 103, 48)
     shape = (2, t, 2, d) if grouped else (2, t, d)
     a, b = torch.randn(2, *shape, device="cuda").unbind()
+    if double_a:
+        a = a.double()
     seq = (torch.arange(t, device="cuda") // 25).int().expand(2, -1).contiguous() if grouped else None
     result = _bmm_chunk_fwd(a, b, c, seq_idx=seq)
-    ra, rb = [v.double().requires_grad_() for v in (a, b)]
+    ra, rb = [v.detach().double().requires_grad_() for v in (a, b)]
 
     def chunks(v):
         v = F.pad(v.reshape(2, t, -1, d), (0, 0, 0, 0, 0, 2 * c - t))
@@ -36,6 +41,7 @@ def test_bmm_chunk(grouped, private, monkeypatch):
         original = [v.clone() for v in (a, b, seed)]
         expected = torch.autograd.grad(ref, (ra, rb), seed.double(), retain_graph=True)
         da, db = _bmm_chunk_vjp(a, b, seed, seq)
+        assert (da.dtype, db.dtype) == (a.dtype, b.dtype)
         if private:
             for _ in range(3):
                 again = _bmm_chunk_vjp(a, b, seed, seq)

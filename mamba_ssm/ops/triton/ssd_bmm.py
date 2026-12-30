@@ -195,14 +195,13 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
     if private:
         m, n = tile_bounds(_bmm_chunk_fwd_kernel, chunk_size, chunk_size)
         a, b = repeat_input(a, n), repeat_input(b, m)
-    da = None if only_b else torch.zeros_like(a, dtype=torch.float32)
+    da = None if only_b else torch.zeros_like(a, dtype=torch.promote_types(a.dtype, torch.float32))
+    db = torch.zeros_like(b, dtype=torch.promote_types(b.dtype, torch.float32))
     if residual is None:
-        db = torch.zeros_like(b, dtype=torch.float32)
         reverse = _bmm_reverse_b if only_b else _bmm_reverse
     else:
         assert only_b and residual.shape == b[:batch].shape
         # Include the supplied residual just once, even for a tiled sum.
-        db = torch.zeros_like(b, dtype=torch.float32)
         db[:batch].copy_(residual)
         reverse = _bmm_accumulate_b
     types = (a.dtype, dout.dtype if only_b else b.dtype)
@@ -229,5 +228,5 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
     if only_b:
         return None, db
     if grads_in_fp32:
-        return da, db
+        return da.float(), db.float()
     return da.to(a.dtype), db.to(b.dtype)
