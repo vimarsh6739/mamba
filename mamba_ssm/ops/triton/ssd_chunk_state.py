@@ -98,10 +98,22 @@ def _chunk_cumsum_fwd_kernel(
     tl.store(dA_cs_ptrs, dA_cs, mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size))
 
 
+# The reverse scan and two parameter reductions keep more values live
+# than the forward scan. Include a single warp per head for short chunks.
+_cumsum_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config({"BLOCK_SIZE_H": h}, num_warps=w, num_stages=1)
+        for h, w in ((1, 1), (1, 2), (1, 4), (2, 2), (4, 4), (8, 4))
+    ]),
+    key=["chunk_size", "nheads", "DT_SOFTPLUS", "HAS_DT_BIAS", "PREFIX", "PRIVATE_PARAMS"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_chunk_cumsum_fwd_kernel.fn)
+
+
 @lru_cache(None)
 def _cumsum_reverse(has_bias):
     names = ("dt_ptr", "A_ptr") + (("dt_bias_ptr",) if has_bias else ())
-    return vtc.autodiff(_chunk_cumsum_fwd_kernel, fast_math=True, strong_zero=True, zeroed_grad_args=names)
+    return vtc.autodiff(_cumsum_reverse_primal, fast_math=True, strong_zero=True, zeroed_grad_args=names)
 
 
 @triton.autotune(

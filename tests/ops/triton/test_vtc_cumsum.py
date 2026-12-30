@@ -10,7 +10,7 @@ from mamba_ssm.ops.triton.ssd_chunk_state import (
 
 
 @pytest.mark.parametrize(
-    "softplus,bias,private", [(True, True, False), (False, False, False), (True, True, True)]
+    "softplus,bias,private", [(True, True, False), (False, False, False), (True, True, True), (False, True, False)]
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_cumsum_vjp(softplus, bias, private, dtype, monkeypatch):
