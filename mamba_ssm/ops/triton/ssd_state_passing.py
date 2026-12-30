@@ -148,7 +148,7 @@ def _state_passing_vjp(states, dA_chunk_cumsum, dout, dfinal_states=None,
         block = min(cfg.kwargs["BLOCK_SIZE"] for cfg in _state_passing_fwd_kernel.configs)
         tiles = triton.cdiv(dim, block)
         dA = dA.repeat(tiles, 1, 1)
-    ddA = torch.zeros_like(dA, dtype=torch.float32)
+    ddA = torch.zeros_like(dA, dtype=torch.promote_types(dA.dtype, torch.float32))
     init = dinit = None
     if initial_states is not None:
         init = initial_states.contiguous()

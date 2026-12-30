@@ -17,13 +17,17 @@ from mamba_ssm.ops.triton.ssd_state_passing import (
         (True, False, True),
     ],
 )
-def test_state_passing(initial, packed, private, monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_state_passing(initial, packed, private, dtype, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(39)
     b, n, h, d = 2, 5, 3, 4099 if private else 129
-    values = [torch.randn(b, n, h, d, device="cuda"), -torch.rand(b, h, n, 3, device="cuda")[..., 1]]
+    values = [
+        torch.randn(b, n, h, d, device="cuda").to(dtype),
+        -torch.rand(b, h, n, 3, device="cuda").to(dtype)[..., 1],
+    ]
     if initial:
-        values.append(torch.randn(b, h, d, device="cuda"))
+        values.append(torch.randn(b, h, d, device="cuda").to(dtype))
     for x in values:
         x.requires_grad_()
     orig = [x.detach().clone() for x in values]
@@ -67,5 +71,6 @@ def test_state_passing(initial, packed, private, monkeypatch):
                 repeat = torch.autograd.grad(result, values, seeds, retain_graph=True)
                 assert all(torch.equal(a, b) for a, b in zip(got, repeat, strict=True))
         for g, expected in zip(got, want, strict=True):
+            assert g.dtype == dtype
             torch.testing.assert_close(g.double(), expected, rtol=1e-5, atol=1e-5)
         assert all(torch.equal(a, b) for a, b in zip(orig + before, values + seeds))
