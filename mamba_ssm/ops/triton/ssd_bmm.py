@@ -49,14 +49,21 @@ def _bmm_chunk_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
     PRIVATE: tl.constexpr = False,
+    SPLIT_K: tl.constexpr = False,
 ):
     pid_b = tl.program_id(axis=1)
     pid_ch = tl.program_id(axis=2)
     pid_c = pid_ch // ngroups
     pid_h = pid_ch - pid_c * ngroups
     num_pid_n = tl.cdiv(chunk_size, BLOCK_SIZE_N)
-    pid_m = tl.program_id(axis=0) // num_pid_n
-    pid_n = tl.program_id(axis=0) % num_pid_n
+    if SPLIT_K:
+        tl.static_assert(not IS_CAUSAL and not HAS_SEQ_IDX and not PRIVATE)
+        pid_m = 0
+        pid_n = tl.program_id(0) // tl.cdiv(K, BLOCK_SIZE_K)
+        pid_k = tl.program_id(0) % tl.cdiv(K, BLOCK_SIZE_K)
+    else:
+        pid_m = tl.program_id(axis=0) // num_pid_n
+        pid_n = tl.program_id(axis=0) % num_pid_n
     if IS_CAUSAL:
         if pid_n * BLOCK_SIZE_N >= (pid_m + 1) * BLOCK_SIZE_M:
             return
@@ -71,9 +78,28 @@ def _bmm_chunk_fwd_kernel(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
+    chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
+    if SPLIT_K:
+        # A second schedule of the same product, differentiated only. Each
+        # program reads one B tile and uses it for every M tile. Its VJP
+        # can accumulate dB locally across the loop and store it once.
+        offs_k += pid_k * BLOCK_SIZE_K
+        b_idx = offs_n[None, :] * stride_b_seqlen + offs_k[:, None] * stride_bk
+        valid_b = (offs_n[None, :] < chunk_size_limit) & (offs_k[:, None] < K)
+        right = tl.load(b_ptr + b_idx, mask=valid_b, other=0.0).to(dot_dtype)
+        out_ptr += pid_b * stride_out_batch + pid_c * stride_out_chunk + pid_h * stride_out_head
+        for m in range(0, chunk_size, BLOCK_SIZE_M):
+            rows = m + offs_m
+            a_idx = rows[:, None] * stride_a_seqlen + offs_k[None, :] * stride_ak
+            valid_a = (rows[:, None] < chunk_size_limit) & (offs_k[None, :] < K)
+            left = tl.load(a_ptr + a_idx, mask=valid_a, other=0.0).to(dot_dtype)
+            tile = tl.dot(left, right).to(out_ptr.dtype.element_ty)
+            offsets = rows[:, None] * stride_outm + offs_n[None, :] * stride_outn
+            valid = (rows[:, None] < chunk_size) & (offs_n[None, :] < chunk_size)
+            tl.atomic_add(out_ptr + offsets, tile, mask=valid, sem="relaxed")
+        return
     a_ptrs = a_ptr + (offs_m[:, None] * stride_a_seqlen + offs_k[None, :] * stride_ak)
     b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_b_seqlen)
-    chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
@@ -149,6 +175,34 @@ _bmm_full_m_primal = triton.autotune(
 )(_bmm_chunk_fwd_kernel.fn)
 _bmm_store_b = vtc.autodiff(
     _bmm_full_m_primal, fast_math=True, zeroed_grad_args=("b_ptr",),
+)
+
+
+# With a 256-row chunk, a whole M tile is expensive to hold in registers.
+# Splitting K supplies parallelism even when there is just one group.
+_bmm_split_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=n, BLOCK_SIZE_K=k),
+                      num_warps=w, num_stages=s)
+        for m, n, k, w, s in (
+            (32, 32, 32, 1, 3),
+            (32, 32, 64, 4, 3),
+            (32, 64, 32, 4, 3),
+            (32, 64, 64, 4, 3),
+            (32, 64, 64, 8, 3),
+            (32, 128, 32, 4, 3),
+            (64, 64, 32, 4, 3),
+            (64, 128, 32, 4, 3),
+        )
+    ]),
+    key=["seqlen", "chunk_size", "K", "ngroups"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_bmm_chunk_fwd_kernel.fn)
+_bmm_split = vtc.autodiff(
+    _bmm_split_primal, fast_math=True, zeroed_grad_args=("a_ptr", "b_ptr"),
+)
+_bmm_split_b = vtc.autodiff(
+    _bmm_split_primal, fast_math=True, zeroed_grad_args=("b_ptr",),
 )
 
 
@@ -243,13 +297,19 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
         m, n = tile_bounds(_bmm_reverse_primal, chunk_size, chunk_size)
         a, b = repeat_input(a, n), repeat_input(b, m)
     da = None if only_b else torch.zeros_like(a, dtype=torch.promote_types(a.dtype, torch.float32))
+    split = (not private and not causal and seq_idx is None and residual is None
+             and 128 < chunk_size <= 256 and 64 < k <= 128
+             and a.dtype == b.dtype == dout.dtype
+             and a.dtype in (torch.float16, torch.bfloat16, torch.float32))
     # Keep partial sums, residual updates and wider destinations in FP32.
     # Small chunks benefit from parallelizing the reduction over M.
     store_b = (only_b and final_cast and not grads_in_fp32 and not private and residual is None
                and b.dtype in (torch.float16, torch.bfloat16) and b.dtype == a.dtype == dout.dtype
-               and 64 < chunk_size <= 128 and k <= 64)
+               and (split or (64 < chunk_size <= 128 and k <= 64)))
     db = torch.zeros_like(b, dtype=b.dtype if store_b else torch.promote_types(b.dtype, torch.float32))
-    if store_b:
+    if split:
+        reverse = _bmm_split_b if only_b else _bmm_split
+    elif store_b:
         reverse = _bmm_store_b
     elif residual is None:
         reverse = _bmm_reverse_b if only_b else _bmm_reverse
@@ -261,7 +321,8 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
     types = (a.dtype, dout.dtype if only_b else b.dtype)
     dot_dtype = (tl.bfloat16 if torch.bfloat16 in types else
                  (tl.float16 if torch.float16 in types else tl.float32))
-    grid = lambda meta: (triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"]) *
+    grid = lambda meta: ((triton.cdiv(k, meta["BLOCK_SIZE_K"]) if split
+                          else triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"])) *
                          triton.cdiv(chunk_size, meta["BLOCK_SIZE_N"]), batch, nchunks * ngroups)
     with torch.cuda.device(a.device.index):
         reverse[grid](
@@ -273,7 +334,7 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
             dout.stride(0), dout.stride(1), dout.stride(2) if groups else 0,
             dout.stride(-2), dout.stride(-1),
             *(seq_idx.stride() if seq_idx is not None else (0, 0)),
-            causal, dot_dtype, HAS_SEQ_IDX=seq_idx is not None, PRIVATE=private,
+            causal, dot_dtype, HAS_SEQ_IDX=seq_idx is not None, PRIVATE=private, SPLIT_K=split,
         )
     if private:
         db = reduce_copies(db, m)
