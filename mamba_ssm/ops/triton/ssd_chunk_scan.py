@@ -1382,8 +1382,10 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
     values = tuple(t.contiguous() if t is not None else None
                    for t in (cb, x, dt, dA_cumsum, C, states, D, z))
     cb, x, dt, dA, C, states, D, z = values
-    grads = tuple(torch.zeros_like(t, dtype=torch.float32) if t is not None else None
-                  for t in values)
+    grads = tuple(
+        torch.zeros_like(t, dtype=torch.promote_types(t.dtype, torch.float32)) if t is not None else None
+        for t in values
+    )
     acb, ax, adt, ada, aC, astates, aD, az = (
         vtc.Duplicated(t, g) if t is not None else None for t, g in zip(values, grads)
     )

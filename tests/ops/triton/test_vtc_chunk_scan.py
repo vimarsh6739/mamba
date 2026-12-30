@@ -9,14 +9,15 @@ from mamba_ssm.ops.triton.ssd_chunk_scan import (
 )
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16"])
+@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double"])
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
     c, h, g, p, n = 64, 4, 2, 32, 32
     mixed = mode == "mixed"
     gated_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mode)
-    if gated_dtype is not None:
+    double_scalars = mode == "double"
+    if gated_dtype is not None or double_scalars:
         mode = "gate"
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
     if mixed:
@@ -30,6 +31,8 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     x = rand(t, h, p)
     dt = torch.rand(1, h, 2, c, device="cuda")
     logs = -(0.01 + dt * 0.1).cumsum(-1)
+    if double_scalars:
+        dt, logs = dt.double(), logs.double()
     if mode == "flat":
         # The primal's roundoff guard should pass gradients at equality.
         logs.zero_()
@@ -48,7 +51,8 @@ def test_vtc_chunk_scan(mode, monkeypatch):
             B, C, x, states = (v.to(gated_dtype) for v in (B, C, x, states))
         values = [B, C, x, dt, logs, states]
         if mode == "gate":
-            values += [torch.randn(h, p, device="cuda"), rand(t, h, p).to(x.dtype)]
+            D = torch.randn(h, p, device="cuda")
+            values += [D.double() if double_scalars else D, rand(t, h, p).to(x.dtype)]
         out = chunk_scan(*(v.requires_grad_() for v in values))
     original = [v.clone() for v in values]
     leaves = [v.detach().double().requires_grad_() for v in values]
