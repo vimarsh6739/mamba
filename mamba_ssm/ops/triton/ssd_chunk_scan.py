@@ -88,10 +88,14 @@ def _chunk_scan_fwd_kernel(
     PRIVATE: tl.constexpr = False,
     history_ptr=None,
 ):
-    # Keep the history replay in IEEE for narrow gated scans. With
-    # the smaller VJP tiles the causal product can stay in its native
-    # precision, including when the history dot is saved.
-    REPLAY_FP32: tl.constexpr = AD_CHUNK > 0 and HAS_Z and x_ptr.dtype.element_ty != tl.float32
+    # Wide reverse tiles split the history product into K tiles too.
+    # Reuse the original FP32 history sum and differentiate the original
+    # narrow dots. Keep the IEEE replay workaround on unsaved gated paths.
+    WIDE: tl.constexpr = AD_CHUNK > 0 and BLOCK_SIZE_N >= 64
+    TILED_HISTORY: tl.constexpr = WIDE or (AD_CHUNK >= 128 and AD_STATE > 64
+                                           and x_ptr.dtype.element_ty == tl.float32 and history_ptr is not None)
+    REPLAY_FP32: tl.constexpr = (AD_CHUNK > 0 and HAS_Z and x_ptr.dtype.element_ty != tl.float32
+                                 and not (WIDE and history_ptr is not None))
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
     pid_b = pid_bc - pid_c * batch
@@ -134,31 +138,20 @@ def _chunk_scan_fwd_kernel(
     # Assertion `!(srcMmaLayout && dstMmaLayout) && "Unexpected mma -> mm a layout conversion"' failed.
     # With Triton 2.2.0, this works
     if IS_TRITON_22 or pid_c > -1:
-        # Faster to just do 1 iteration with larger BLOCK_SIZE_K, up to block size 128
-        offs_k_dstate = tl.arange(0, BLOCK_SIZE_DSTATE if BLOCK_SIZE_DSTATE <= 128 else BLOCK_SIZE_K)
+        # Preserve the single-dot forward and the compact reverse tiles.
+        ONE_DOT: tl.constexpr = BLOCK_SIZE_DSTATE <= 128 and (not TILED_HISTORY or AD_STATE <= BLOCK_SIZE_K)
+        offs_k_dstate = tl.arange(0, BLOCK_SIZE_DSTATE if ONE_DOT else BLOCK_SIZE_K)
         C_ptrs = C_ptr + (offs_m[:, None] * stride_C_seqlen + offs_k_dstate[None, :] * stride_C_dstate)
         prev_states_ptrs = prev_states_ptr + (offs_n[None, :] * stride_states_hdim + offs_k_dstate[:, None] * stride_states_dstate)
         if not HAS_SEQ_IDX:
             scale_m = tl.exp(dA_cs_m)
         else:
             scale_m = tl.where(seq_idx_m == seq_idx_prev, tl.exp(dA_cs_m), 0.0)
-        if BLOCK_SIZE_DSTATE <= 128:
+        if ONE_DOT:
             C = tl.load(C_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate), other=0.0)
             prev_states = tl.load(prev_states_ptrs, mask=(offs_k_dstate[:, None] < dstate) & (offs_n[None, :] < hdim), other=0.0)
             prev_states = prev_states.to(C_ptr.dtype.element_ty)
             history = _scan_product(C, prev_states, REPLAY_FP32)
-            if history_ptr is not None:
-                # The derivative of scale_m needs the product *before*
-                # scaling. Save that exact FP32 result in the forward
-                # program so its two input adjoints still come from AD.
-                history_ptr += pid_b * stride_out_batch + pid_c * chunk_size * stride_out_seqlen + pid_h * stride_out_head
-                ptrs = history_ptr + offs_m[:, None] * stride_out_seqlen + offs_n[None, :] * stride_out_hdim
-                valid = (offs_m[:, None] < chunk_size_limit) & (offs_n[None, :] < hdim)
-                if AD_CHUNK:
-                    history = vtc.saved_value(history, tl.load(ptrs, mask=valid, other=0.0))
-                else:
-                    tl.store(ptrs, history, mask=valid)
-            acc = history * scale_m[:, None]
         else:
             for k in range(0, AD_STATE if AD_STATE else dstate, BLOCK_SIZE_K):
                 C = tl.load(C_ptrs + k * stride_C_dstate, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
@@ -166,7 +159,20 @@ def _chunk_scan_fwd_kernel(
                 prev_states = tl.load(prev_states_ptrs + k * stride_states_dstate, mask=(offs_k_dstate[:, None] < dstate - k) & (offs_n[None, :] < hdim), other=0.0)
                 prev_states = prev_states.to(C_ptr.dtype.element_ty)
                 acc += _scan_product(C, prev_states, REPLAY_FP32)
-            acc *= scale_m[:, None]
+            history = acc
+
+        if history_ptr is not None:
+            # The derivative of scale_m needs the product *before*
+            # scaling. Save that exact FP32 result in the forward
+            # program so its two input adjoints still come from AD.
+            history_ptr += pid_b * stride_out_batch + pid_c * chunk_size * stride_out_seqlen + pid_h * stride_out_head
+            ptrs = history_ptr + offs_m[:, None] * stride_out_seqlen + offs_n[None, :] * stride_out_hdim
+            valid = (offs_m[:, None] < chunk_size_limit) & (offs_n[None, :] < hdim)
+            if AD_CHUNK:
+                history = vtc.saved_value(history, tl.load(ptrs, mask=valid, other=0.0))
+            else:
+                tl.store(ptrs, history, mask=valid)
+        acc = history * scale_m[:, None]
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     cb_ptrs = cb_ptr + (offs_m[:, None] * stride_cb_csize_m + offs_k[None, :] * stride_cb_csize_k)
@@ -1373,8 +1379,25 @@ def _chunk_scan_fwd_training(cb, x, dt, dA_cumsum, C, states, D=None, z=None, se
     return out, (out_x, history)
 
 
-# The causal and history products need several tiles in reverse. Keep
-# both output axes small and try covering the whole short chunk on K.
+def _prune_scan_tiles(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    dtype = args["x_ptr"].dtype
+    long = args["chunk_size"] >= 128 and args["hdim"] >= 64 and 64 <= args["dstate"] <= 128
+    saved = args["history_ptr"] is not None
+    wide = long and dtype in (torch.float16, torch.bfloat16) and (saved or not args["HAS_Z"])
+    pipelined = long and dtype == torch.float32 and saved and args["dstate"] > 64
+
+    def keep(cfg):
+        # Wide gated tiles need the saved sum to avoid replaying the
+        # gate in FP32. For FP32, pipeline the smaller tiles instead.
+        if cfg.kwargs["BLOCK_SIZE_N"] == 64:
+            return wide and (cfg.kwargs["BLOCK_SIZE_M"] < 64 or args["dstate"] > 64)
+        return cfg.num_stages == 1 or pipelined
+
+    return [cfg for cfg in configs if keep(cfg)] or configs
+
+
+# Cover a short chunk on K or pipeline the two long products separately.
 _scan_reverse_primal = triton.autotune(
     configs=autotune_configs([
         triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=n, BLOCK_SIZE_K=k),
@@ -1390,9 +1413,18 @@ _scan_reverse_primal = triton.autotune(
             (32, 16, 64, 8),
             (32, 32, 32, 8),
         )
+    ] + [
+        triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=64, BLOCK_SIZE_K=32),
+                      num_warps=w, num_stages=s)
+        for m, w, s in ((32, 4, 3), (32, 4, 4), (64, 4, 1), (64, 4, 3), (64, 8, 4))
+    ] + [
+        triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=32, BLOCK_SIZE_K=32),
+                      num_warps=w, num_stages=2)
+        for m, w in ((16, 2), (32, 4))
     ]),
     key=["chunk_size", "hdim", "dstate", "seqlen", "nheads_ngroups_ratio",
          "IS_CAUSAL", "HAS_D", "D_HAS_HDIM", "HAS_Z", "HAS_SEQ_IDX", "PRIVATE"],
+    prune_configs_by={"early_config_prune": _prune_scan_tiles},
     do_bench=triton.testing.do_bench_cudagraph,
 )(_chunk_scan_fwd_kernel.fn)
 
