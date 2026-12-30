@@ -97,11 +97,24 @@ def _state_passing_fwd_kernel(
         out_ptrs += stride_out_chunk
 
 
+# A small feature tile gives short sequences enough independent work.
+# Wider tiles amortize the decay reduction for larger hidden states.
+_state_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config({"BLOCK_SIZE": n}, num_warps=w, num_stages=s)
+        for n, w, s in ((32, 1, 2), (64, 1, 1), (128, 2, 1),
+                        (256, 4, 1), (512, 4, 1), (1024, 8, 1))
+    ]),
+    key=["dim", "nchunks", "HAS_INITSTATES", "HAS_SEQ_IDX", "PRIVATE_DECAY"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_state_passing_fwd_kernel.fn)
+
+
 _state_reverse = vtc.autodiff(
-    _state_passing_fwd_kernel, fast_math=True, zeroed_grad_args=("states_ptr", "dA_cs_ptr"),
+    _state_reverse_primal, fast_math=True, zeroed_grad_args=("states_ptr", "dA_cs_ptr"),
 )
 _state_reverse_init = vtc.autodiff(
-    _state_passing_fwd_kernel, fast_math=True, zeroed_grad_args=("states_ptr", "dA_cs_ptr", "initstates_ptr"),
+    _state_reverse_primal, fast_math=True, zeroed_grad_args=("states_ptr", "dA_cs_ptr", "initstates_ptr"),
 )
 
 
@@ -158,7 +171,7 @@ def _state_passing_vjp(states, dA_chunk_cumsum, dout, dfinal_states=None,
     # each block its own accumulator, then sum in feature-block order.
     private = use_deterministic_mode()
     if private:
-        block = min(cfg.kwargs["BLOCK_SIZE"] for cfg in _state_passing_fwd_kernel.configs)
+        block = min(cfg.kwargs["BLOCK_SIZE"] for cfg in _state_reverse_primal.configs)
         tiles = triton.cdiv(dim, block)
         dA = dA.repeat(tiles, 1, 1)
     ddA = torch.zeros_like(dA, dtype=torch.promote_types(dA.dtype, torch.float32))
