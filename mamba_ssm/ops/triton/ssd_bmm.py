@@ -38,7 +38,7 @@ def _bmm_chunk_fwd_kernel(
     # Pointers to matrices
     a_ptr, b_ptr, out_ptr, seq_idx_ptr,
     # Matrix dimensions
-    seqlen, chunk_size, K, ngroups,
+    seqlen, chunk_size: tl.constexpr, K: tl.constexpr, ngroups,
     stride_a_batch, stride_a_seqlen, stride_a_head, stride_ak,
     stride_b_batch, stride_b_seqlen, stride_b_head, stride_bk,
     stride_out_batch, stride_out_chunk, stride_out_head, stride_outm, stride_outn,
@@ -99,7 +99,9 @@ def _bmm_chunk_fwd_kernel(
 
 # The VJP holds a seed tile and up to two dot products live. Large forward
 # tiles spill in reverse, especially with FP32 operands. Tune the same JIT
-# body independently and keep a few wider candidates for longer sequences.
+# body independently. The chunk size and K are already autotune keys.
+# Specializing them lets a tile cover the whole reduction without a loop
+# or atomics on the uniquely owned factor.
 _bmm_reverse_primal = triton.autotune(
     configs=autotune_configs([
         triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=n, BLOCK_SIZE_K=k),
@@ -112,8 +114,12 @@ _bmm_reverse_primal = triton.autotune(
             (32, 32, 16, 4, 2),
             (32, 32, 32, 4, 1),
             (32, 32, 64, 4, 1),
+            (32, 64, 64, 4, 1),
             (64, 32, 32, 8, 1),
             (64, 32, 64, 8, 1),
+            (64, 64, 32, 4, 1),
+            (64, 64, 64, 4, 1),
+            (128, 32, 64, 4, 1),
         )
     ]),
     key=["seqlen", "chunk_size", "K", "ngroups", "IS_CAUSAL", "HAS_SEQ_IDX", "PRIVATE"],

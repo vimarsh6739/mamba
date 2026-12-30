@@ -63,6 +63,29 @@ def test_bmm_chunk(grouped, private, double_a, monkeypatch):
         assert all(torch.equal(x, y) for x, y in zip((a, b, seed), original))
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_bmm_wide_reduction_tail(dtype):
+    # Small integers make the input, products and FP32 sums exact. Exercise
+    # both a full 128-row chunk and the mask on the final chunk.
+    torch.manual_seed(314)
+    a, b = torch.randint(-2, 3, (2, 2, 229, 2, 64), device="cuda").to(dtype).unbind()
+    seed = torch.randint(-2, 3, (2, 2, 2, 128, 128), device="cuda").to(dtype)
+    original = seed.clone()
+    x, y = [v.double().requires_grad_() for v in (a, b)]
+
+    def chunks(value):
+        padded = F.pad(value, (0, 0, 0, 0, 0, 27))
+        return padded.reshape(2, 2, 128, 2, 64).transpose(2, 3)
+
+    ref = chunks(x) @ chunks(y).transpose(-1, -2)
+    expected = torch.autograd.grad(ref, (x, y), seed.double())
+    grads = _bmm_chunk_vjp(a, b, seed, grads_in_fp32=True)
+    for grad, want in zip(grads, expected):
+        torch.testing.assert_close(grad, want.float(), rtol=0, atol=0)
+    assert torch.equal(_bmm_chunk_bwd(a, seed), expected[1].to(dtype))
+    assert torch.equal(seed, original)
+
+
 def test_bmm_init_to_zero_hook():
     # External autotuners may import the original hook, even though the
     # generated BMM initializes its own destinations.
