@@ -87,6 +87,7 @@ def _chunk_scan_fwd_kernel(
     AD_STATE: tl.constexpr = 0,
     PRIVATE: tl.constexpr = False,
     history_ptr=None,
+    TILES_LAST: tl.constexpr = False,
 ):
     # Wide reverse tiles split the history product into K tiles too.
     # Reuse the original FP32 history sum and differentiate the original
@@ -96,13 +97,14 @@ def _chunk_scan_fwd_kernel(
                                            and x_ptr.dtype.element_ty == tl.float32 and history_ptr is not None)
     REPLAY_FP32: tl.constexpr = (AD_CHUNK > 0 and HAS_Z and x_ptr.dtype.element_ty != tl.float32
                                  and not (WIDE and history_ptr is not None))
-    pid_bc = tl.program_id(axis=1)
+    pid_bc = tl.program_id(axis=0 if TILES_LAST else 1)
     pid_c = pid_bc // batch
     pid_b = pid_bc - pid_c * batch
-    pid_h = tl.program_id(axis=2)
+    pid_h = tl.program_id(axis=1 if TILES_LAST else 2)
+    pid_tile = tl.program_id(axis=2 if TILES_LAST else 0)
     num_pid_n = tl.cdiv(hdim, BLOCK_SIZE_N)
-    pid_m = tl.program_id(axis=0) // num_pid_n
-    pid_n = tl.program_id(axis=0) % num_pid_n
+    pid_m = pid_tile // num_pid_n
+    pid_n = pid_tile % num_pid_n
     if PRIVATE:
         # Each input shared across programs gets a distinct copy along
         # the grid axes that would otherwise contribute to one adjoint.
@@ -1494,8 +1496,15 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
         # Combined reverse can also supply the output projection's input.
         # Its normal Duplicated output consumes its seed, so give it a copy.
         result = vtc.Duplicated(recompute, seed.clone())
-    grid = lambda meta: (triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"]) *
-                         triton.cdiv(headdim, meta["BLOCK_SIZE_N"]), batch * nchunks, nheads)
+    # Space out tiles updating the same input gradients. The private
+    # copies in deterministic mode are already indexed by tile on X.
+    tiles_last = (not private and 128 < chunk_size <= 256 and 64 < dstate <= 128
+                  and 64 <= headdim <= 256 and x.dtype in (torch.float16, torch.bfloat16))
+
+    def grid(meta):
+        tiles = triton.cdiv(chunk_size, meta["BLOCK_SIZE_M"]) * triton.cdiv(headdim, meta["BLOCK_SIZE_N"])
+        return (batch * nchunks, nheads, tiles) if tiles_last else (tiles, batch * nchunks, nheads)
+
     with torch.cuda.device(x.device.index):
         _scan_reverse(D is not None, z is not None)[grid](
             acb, ax, az, result, vtc.Const(out_x),
@@ -1511,7 +1520,7 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
             HAS_Z=z is not None, HAS_SEQ_IDX=seq_idx is not None,
             BLOCK_SIZE_DSTATE=max(triton.next_power_of_2(dstate), 16),
             IS_TRITON_22=TRITON_22, AD_CHUNK=chunk_size, AD_STATE=dstate, PRIVATE=private,
-            history_ptr=vtc.Const(history),
+            history_ptr=vtc.Const(history), TILES_LAST=tiles_last,
         )
     if private:
         dcb, dx, ddt, dlogs, dC, dstates, dD, dz = grads

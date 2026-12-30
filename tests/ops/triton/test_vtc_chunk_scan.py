@@ -37,7 +37,7 @@ def test_prune_scan_tiles():
 @pytest.mark.parametrize(
     "mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short", "long", "long-half",
              "long-plain", "wide", "wide-half", "wide-state", "wide-plain", "wide-warps",
-             "wide-float", "wide-square", "wide-saved", "wide-saved-half", "wide-packed"]
+             "wide-float", "wide-square", "wide-saved", "wide-saved-half", "wide-packed", "wide-private"]
 )
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
@@ -51,6 +51,7 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         c, p, n = 128, 64, 64
         mode = {"long": "bf16", "long-half": "fp16", "long-plain": "plain"}[mode]
     unsaved = mode == "wide-plain"
+    private = mode == "wide-private"
     packed_half = mode == "wide-packed"
     plain_half = unsaved or mode.startswith("wide-saved")
     if mode.startswith("wide"):
@@ -60,10 +61,13 @@ def test_vtc_chunk_scan(mode, monkeypatch):
                    "wide-plain": (64, 4, 3), "wide-warps": (64, 8, 4),
                    "wide-saved": (64, 4, 3), "wide-saved-half": (64, 4, 3),
                    "wide-packed": (64, 4, 3),
+                   "wide-private": (64, 4, 3),
                    "wide-float": (16, 2, 2), "wide-square": (32, 4, 2)}[mode]
         c, p, n = (128, 64, 64) if m == 32 and s != 2 else (256, 64, 113)
         if unsaved:
             c = 128
+        if mode in ("wide-saved-half", "wide-private"):
+            p = 80  # Partial N tile, with and without a permuted grid.
         mode = "gate" if s == 2 else "fp16" if mode.endswith("-half") else "bf16"
         configs = [
             cfg for cfg in _scan_reverse_primal.configs
@@ -78,7 +82,7 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     double_scalars = mode == "double"
     if narrow is not None or double_scalars:
         mode = "plain" if plain_half else "gate"
-    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
+    monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed or private else "0")
     if mixed:
         c, p = 128, 80
         mode = "packed"
@@ -183,6 +187,9 @@ def test_vtc_chunk_scan(mode, monkeypatch):
                 assert torch.equal(history, saved)
         else:
             grads = torch.autograd.grad(out, values, seed, retain_graph=True)
+            if private:
+                again = torch.autograd.grad(out, values, seed, retain_graph=True)
+                assert all(torch.equal(u, v) for u, v in zip(grads, again, strict=True))
             if history is not None:
                 assert torch.equal(history, saved)
         if mixed:
