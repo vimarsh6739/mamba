@@ -787,7 +787,9 @@ _chunk_state_reverse_primal = triton.autotune(
             (16, 16, 64, 8),
             (32, 16, 32, 4),
             (32, 32, 32, 4),
+            (32, 32, 64, 4),
             (32, 32, 64, 8),
+            (32, 32, 128, 8),
         )
     ]),
     key=["hdim", "dstate", "chunk_size", "seqlen", "nheads_ngroups_ratio", "HAS_SEQ_IDX", "PRIVATE"],

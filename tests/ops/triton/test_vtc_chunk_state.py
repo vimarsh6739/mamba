@@ -8,7 +8,7 @@ from mamba_ssm.ops.triton.ssd_chunk_state import (
 )
 
 
-@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed", "double", "short"])
+@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed", "double", "short", "fp16", "bf16"])
 def test_vtc_chunk_state(mode, monkeypatch):
     mixed = mode == "mixed"
     packed = mixed or mode == "packed"
@@ -20,10 +20,13 @@ def test_vtc_chunk_state(mode, monkeypatch):
         # Exercise a partial final chunk with K tiles wider than a chunk
         # and tails in both output dimensions.
         t, c, d, n = 49, 32, 33, 17
+    narrow = {"fp16": torch.float16, "bf16": torch.bfloat16, "mixed": torch.bfloat16}.get(mode)
+    if mode in ("fp16", "bf16"):
+        t, c, d, n = 231, 128, 64, 64
     B = torch.randn(2, t, 2, n, device="cuda") * 0.2
     x = torch.randn(2, t, h, d, device="cuda")
-    if mixed:
-        B, x = B.bfloat16(), x.bfloat16()
+    if narrow is not None:
+        B, x = B.to(narrow), x.to(narrow)
     dt = torch.rand(2, h, 2, c, device="cuda")
     decay = -(0.01 + dt * 0.1).cumsum(-1)
     if mode == "double":
@@ -55,14 +58,17 @@ def test_vtc_chunk_state(mode, monkeypatch):
     ref = torch.stack(refs, dim=1)
 
     def check(actual, reference, atol, rtol):
-        if mixed:
+        if narrow is not None:
             error = (actual.double() - reference).abs()
-            assert error.norm() <= 0.015 * reference.norm()
-            assert error.max() <= 0.04 * reference.abs().max()
+            l2, linf = (0.003, 0.01) if narrow == torch.float16 else (0.015, 0.04)
+            assert error.norm() <= l2 * reference.norm()
+            assert error.max() <= linf * reference.abs().max()
         else:
             torch.testing.assert_close(actual.double(), reference, atol=atol, rtol=rtol)
 
     check(out, ref, atol=3e-6, rtol=3e-6)
+    if narrow is not None:
+        assert out.dtype == torch.float32
     for g in (torch.randn_like(out), torch.zeros_like(out)):
         seed = g.clone()
         expected = torch.autograd.grad(ref, leaves, g.double(), retain_graph=True)
