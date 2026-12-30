@@ -698,7 +698,7 @@ def _chunk_cumsum_vjp(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False,
             value = value.expand(batch, nchunks, -1).contiguous()
         else:
             value = value.contiguous()
-        grad = torch.zeros_like(value, dtype=torch.float32)
+        grad = torch.zeros_like(value, dtype=torch.promote_types(value.dtype, torch.float32))
         return vtc.Duplicated(value, grad), grad
 
     rate, dA = param(A)
@@ -725,7 +725,8 @@ def _chunk_cumsum_vjp(ddA, ddt_out, dt, A, dt_bias=None, dt_softplus=False,
     if ddt is not None:
         assert ddt.shape == grad.shape
         grad = ddt.copy_(grad)
-    return grad, dA, dbias
+    # The SSD helper returns FP32 parameter gradients even for double inputs.
+    return grad, dA.float(), dbias.float() if dbias is not None else None
 
 
 def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_fp32=True):

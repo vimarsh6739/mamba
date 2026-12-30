@@ -12,15 +12,16 @@ from mamba_ssm.ops.triton.ssd_chunk_state import (
 @pytest.mark.parametrize(
     "softplus,bias,private", [(True, True, False), (False, False, False), (True, True, True)]
 )
-def test_cumsum_vjp(softplus, bias, private, monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cumsum_vjp(softplus, bias, private, dtype, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", str(int(private)))
     torch.manual_seed(70)
-    dt = torch.randn(2, 103, 7, device="cuda")[..., :5]
+    dt = torch.randn(2, 103, 7, device="cuda").to(dtype)[..., :5]
     dt[:, 0, 0] = 100  # the linear softplus branch must not see 0 * exp(100)
-    A = -torch.rand(5, device="cuda")
+    A = -torch.rand(5, device="cuda").to(dtype)
     b = torch.randn_like(A) if bias else None
     limit = (0.2, 1.2)
-    ref = [v.double().requires_grad_() for v in (dt, A, b) if v is not None]
+    ref = [v.detach().double().requires_grad_() for v in (dt, A, b) if v is not None]
     step = ref[0] + ref[2] if bias else ref[0]
     if softplus:
         step = F.softplus(step)
@@ -40,6 +41,9 @@ def test_cumsum_vjp(softplus, bias, private, monkeypatch):
             got = fun(*seeds, *args, ddt=buffer[..., :5])
             assert got[0].data_ptr() == buffer.data_ptr() and (buffer[..., 5:] == 17).all()
             assert (got[2] is not None) == bias
+            assert got[0].dtype == dtype and got[1].dtype == torch.float32
+            if bias:
+                assert got[2].dtype == torch.float32
             if 0 not in live:
                 # The processed steps do not depend on the decay rate.
                 assert not got[1].count_nonzero()
