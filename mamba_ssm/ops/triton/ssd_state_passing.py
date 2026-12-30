@@ -44,7 +44,7 @@ def _state_passing_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     PRIVATE_DECAY: tl.constexpr = False,
-    history_ptr=None,
+    history_ptr=None, SAVE_HISTORY: tl.constexpr = False,
 ):
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
@@ -85,8 +85,11 @@ def _state_passing_fwd_kernel(
         if history_ptr is not None:
             hist = history_ptr + pid_b * stride_out_batch + pid_h * stride_out_head
             offset = c.to(tl.int64) * stride_out_chunk + offs_m * stride_out_dim
-            h = tl.load(hist + offset, mask=offs_m < dim, other=0.)
-            states = vtc.saved_value(states, h.to(tl.float32))
+            if SAVE_HISTORY:
+                tl.store(hist + offset, states, mask=offs_m < dim)
+            else:
+                h = tl.load(hist + offset, mask=offs_m < dim, other=0.)
+                states = vtc.saved_value(states, h.to(tl.float32))
         states = scale * states + new_states
         if c < nchunks - 1:
             tl.store(out_ptrs, states, mask=offs_m < dim)
@@ -119,7 +122,7 @@ _state_reverse_init = vtc.autodiff(
 
 
 def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=None, chunk_size=None,
-                       out_dtype=None):
+                       out_dtype=None, history=None):
     batch, nchunks, nheads, dim = states.shape
     assert dA_chunk_cumsum.shape == (batch, nheads, nchunks)
     if initial_states is not None:
@@ -130,6 +133,9 @@ def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=Non
         assert seq_idx.shape == (batch, seqlen)
     out_dtype = states.dtype if out_dtype is None else out_dtype
     out = torch.empty((batch, nchunks, nheads, dim), device=states.device, dtype=out_dtype)
+    if history is not None:
+        assert history.shape == out.shape and history.is_contiguous() and history.dtype == torch.float32
+        assert history.device == out.device
     final_states = torch.empty((batch, nheads, dim), device=states.device, dtype=torch.float32)
     grid = lambda META: (triton.cdiv(dim, META['BLOCK_SIZE']), batch, nheads)
     with torch.cuda.device(states.device.index):
@@ -144,7 +150,7 @@ def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=Non
               if initial_states is not None else (0, 0, 0)),
             *((seq_idx.stride(0), seq_idx.stride(1)) if seq_idx is not None else (0, 0)),
             HAS_INITSTATES=initial_states is not None,
-            HAS_SEQ_IDX=seq_idx is not None,
+            HAS_SEQ_IDX=seq_idx is not None, history_ptr=history, SAVE_HISTORY=history is not None,
         )
     return out, final_states
 
@@ -210,8 +216,15 @@ class StatePassingFn(torch.autograd.Function):
         assert dA_chunk_cumsum.shape == (batch, nheads, nchunks)
         if states.stride(-1) != 1:
             states = states.contiguous()
-        out, final_states = _state_passing_fwd(states, dA_chunk_cumsum, initial_states)
-        history = out if out.dtype in (torch.float32, torch.float64) else None
+        # Save the entering FP32 state in the forward launch when the
+        # public output is rounded. This avoids replaying the recurrence
+        # to fill an equally wide tape in the reverse kernel.
+        history = None
+        if states.dtype in (torch.float16, torch.bfloat16) and any(ctx.needs_input_grad):
+            history = torch.empty(states.shape, dtype=torch.float32, device=states.device)
+        out, final_states = _state_passing_fwd(states, dA_chunk_cumsum, initial_states, history=history)
+        if out.dtype in (torch.float32, torch.float64):
+            history = out
         ctx.save_for_backward(states, dA_chunk_cumsum, initial_states, history)
         return out, final_states
 

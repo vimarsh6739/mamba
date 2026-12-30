@@ -89,3 +89,19 @@ def test_state_history_precision(dtype, monkeypatch):
     expected = torch.tensor([[[0., 1.0003, 2.0006]]], device="cuda")
     torch.testing.assert_close(result[1], expected, atol=0., rtol=0.)
     assert torch.equal(history, before)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_narrow_state_saves_entering_fp32_value(dtype):
+    # Both public histories round 1 + 2**-12 to 1. The terminal seed
+    # needs the unrounded value when differentiating the last decay.
+    states = torch.tensor([1., 2.**-12, 0.], device="cuda", dtype=dtype).view(1, 3, 1, 1)
+    states = states.expand(2, 3, 2, 37).contiguous().requires_grad_()
+    logs = torch.zeros(2, 2, 3, device="cuda", requires_grad=True)
+    out, final = state_passing(states, logs)
+    assert out.dtype == dtype and final.dtype == torch.float32
+    assert torch.all(out[:, 2] == 1.)
+    ds, da = torch.autograd.grad(final.sum(), (states, logs))
+    expected = torch.tensor([0., 37., 37. * (1. + 2.**-12)], device="cuda")
+    torch.testing.assert_close(da, expected.expand_as(da), rtol=0., atol=0.)
+    torch.testing.assert_close(ds, torch.ones_like(ds), rtol=0., atol=0.)
