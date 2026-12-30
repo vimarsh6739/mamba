@@ -5,12 +5,20 @@ import torch.nn.functional as F
 from mamba_ssm.ops.triton.layer_norm import layer_norm_fn, layer_norm_linear_fn
 
 
-@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed", "double"])
+@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed", "double", "unrolled"])
 @pytest.mark.parametrize("private", [False, True])
 def test_vtc_layer_norm(variant, private, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(42)
     n, d = 21, 113
+    if variant == "unrolled":
+        import triton
+        from mamba_ssm.ops.triton.layer_norm import _norm_reverse_primal
+
+        n = 768
+        variant = "parallel"
+        config = triton.Config({"BLOCK_M": 4}, num_warps=4, num_stages=1)
+        monkeypatch.setattr(_norm_reverse_primal, "configs", [config])
 
     storage = torch.float64 if variant == "double" else torch.float32
 

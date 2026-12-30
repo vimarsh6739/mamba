@@ -8,6 +8,9 @@ def prune_norm_tiles(configs, named_args, **kwargs):
         warps = min(max(width // 256, 1), 8)
         single = [cfg for cfg in configs if cfg.kwargs["BLOCK_M"] == 1]
         return [min(single, key=lambda cfg: abs(cfg.num_warps - warps))]
+    if args.get("HAS_DROPOUT"):
+        # Avoid replicating the random-number generator in an unrolled tile.
+        return [cfg for cfg in configs if cfg.kwargs["BLOCK_M"] == 1]
     # Always retain the original one-row path for odd lengths or wide rows.
     return [
         cfg for cfg in configs
