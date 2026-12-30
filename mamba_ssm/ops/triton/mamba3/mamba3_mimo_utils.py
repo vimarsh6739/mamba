@@ -384,10 +384,28 @@ def dacs_segsum_kernel(
 # Public wrappers – dense (fixed-length sequences)
 # ============================================================================
 
-_dacs_reverse = vtc.autodiff(dacs_segsum_kernel, fast_math=True, zeroed_grad_args=("da_ptr",))
+# A reverse scan of a short chunk fits within a warp. Keep wider
+# configurations for larger chunks and separate dense and packed keys.
+def _segsum_reverse_configs():
+    return [triton.Config({}, num_stages=3, num_warps=w) for w in (1, 2, 4, 8)]
 
 
-_dacs_reverse_varlen = vtc.autodiff(dacs_segsum_kernel_varlen, fast_math=True, zeroed_grad_args=("da_ptr",))
+_dacs_reverse_primal = triton.autotune(
+    configs=_segsum_reverse_configs(),
+    key=["CHUNK_SIZE", "SEQLEN"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(dacs_segsum_kernel.fn)
+_dacs_reverse = vtc.autodiff(_dacs_reverse_primal, fast_math=True, zeroed_grad_args=("da_ptr",))
+
+
+_dacs_reverse_varlen_primal = triton.autotune(
+    configs=_segsum_reverse_configs(),
+    key=["CHUNK_SIZE", "NUM_SEQUENCES", "SEQLEN"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(dacs_segsum_kernel_varlen.fn)
+_dacs_reverse_varlen = vtc.autodiff(
+    _dacs_reverse_varlen_primal, fast_math=True, zeroed_grad_args=("da_ptr",)
+)
 
 
 def _dacs_vjp(da, seeds, chunk_size, *, saved=None, cu_seqlens=None):
