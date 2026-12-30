@@ -97,13 +97,37 @@ def _bmm_chunk_fwd_kernel(
     tl.store(out_ptrs, out, mask=(offs_m[:, None] < chunk_size) & (offs_n[None, :] < chunk_size))
 
 
+# The VJP holds a seed tile and up to two dot products live. Large forward
+# tiles spill in reverse, especially with FP32 operands. Tune the same JIT
+# body independently and keep a few wider candidates for longer sequences.
+_bmm_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=n, BLOCK_SIZE_K=k),
+                      num_warps=w, num_stages=s)
+        for m, n, k, w, s in (
+            (16, 16, 16, 1, 3),
+            (16, 16, 32, 2, 1),
+            (16, 16, 32, 4, 1),
+            (16, 32, 32, 4, 1),
+            (32, 32, 16, 4, 2),
+            (32, 32, 32, 4, 1),
+            (32, 32, 64, 4, 1),
+            (64, 32, 32, 8, 1),
+            (64, 32, 64, 8, 1),
+        )
+    ]),
+    key=["seqlen", "chunk_size", "K", "ngroups", "IS_CAUSAL", "HAS_SEQ_IDX", "PRIVATE"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_bmm_chunk_fwd_kernel.fn)
+
+
 _bmm_reverse = vtc.autodiff(
-    _bmm_chunk_fwd_kernel, fast_math=True, zeroed_grad_args=("a_ptr", "b_ptr"),
+    _bmm_reverse_primal, fast_math=True, zeroed_grad_args=("a_ptr", "b_ptr"),
 )
 _bmm_reverse_b = vtc.autodiff(
-    _bmm_chunk_fwd_kernel, fast_math=True, zeroed_grad_args=("b_ptr",),
+    _bmm_reverse_primal, fast_math=True, zeroed_grad_args=("b_ptr",),
 )
-_bmm_accumulate_b = vtc.autodiff(_bmm_chunk_fwd_kernel, fast_math=True)
+_bmm_accumulate_b = vtc.autodiff(_bmm_reverse_primal, fast_math=True)
 
 
 def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=None):
@@ -193,7 +217,7 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
         b = b.clone()
     private = use_deterministic_mode()
     if private:
-        m, n = tile_bounds(_bmm_chunk_fwd_kernel, chunk_size, chunk_size)
+        m, n = tile_bounds(_bmm_reverse_primal, chunk_size, chunk_size)
         a, b = repeat_input(a, n), repeat_input(b, m)
     da = None if only_b else torch.zeros_like(a, dtype=torch.promote_types(a.dtype, torch.float32))
     db = torch.zeros_like(b, dtype=torch.promote_types(b.dtype, torch.float32))

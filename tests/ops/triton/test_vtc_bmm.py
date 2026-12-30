@@ -5,6 +5,8 @@ from torch.nn import functional as F
 from mamba_ssm.ops.triton.ssd_bmm import (
     _bmm_chunk_bwd,
     _bmm_chunk_fwd,
+    _bmm_chunk_fwd_kernel,
+    _bmm_reverse_primal,
     _bmm_chunk_vjp,
     init_to_zero,
 )
@@ -71,3 +73,15 @@ def test_bmm_init_to_zero_hook():
         hook({"gradient": target, "unused": None, "primal": untouched})
         assert not target.count_nonzero()
         assert torch.all(untouched == 1)
+
+def test_bmm_reverse_tiles():
+    from mamba_ssm.utils.determinism import tile_bounds
+
+    assert _bmm_reverse_primal.fn is _bmm_chunk_fwd_kernel.fn
+    assert _bmm_reverse_primal is not _bmm_chunk_fwd_kernel
+    # Private cotangents must cover every trial, even when the winning
+    # configuration or the forward pass would need fewer copies.
+    rows, cols = tile_bounds(_bmm_reverse_primal, 103, 65)
+    for config in _bmm_reverse_primal.configs:
+        assert rows * config.kwargs["BLOCK_SIZE_M"] >= 103
+        assert cols * config.kwargs["BLOCK_SIZE_N"] >= 65
