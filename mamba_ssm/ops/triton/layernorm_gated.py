@@ -189,8 +189,9 @@ def _layer_norm_bwd(dy, x, weight, bias, eps, mean, rstd, z=None, group_size=Non
         weight = weight.repeat(M, 1)
         if bias is not None:
             bias = bias.repeat(M, 1)
-    dw = torch.zeros_like(weight, dtype=torch.float32)
-    db = torch.zeros_like(bias, dtype=torch.float32) if bias is not None else None
+    # Widen narrow affine adjoints without narrowing double parameters.
+    dw = torch.zeros_like(weight, dtype=torch.promote_types(weight.dtype, torch.float32))
+    db = torch.zeros_like(bias, dtype=torch.promote_types(bias.dtype, torch.float32)) if bias is not None else None
     if dz is not None:
         assert z is not None and dz.shape == z.shape and dz.stride(-1) == 1
     if z is not None:
