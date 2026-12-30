@@ -86,11 +86,11 @@ def _chunk_scan_fwd_kernel(
     AD_CHUNK: tl.constexpr = 0,
     AD_STATE: tl.constexpr = 0,
     PRIVATE: tl.constexpr = False,
+    history_ptr=None,
 ):
-    # A narrow gated scan can stall CUDA 12.9 ptxas during reverse
-    # compilation. Use IEEE products in this replay only. The original
-    # casts of scaled CB and previous states still round the operands
-    # before promotion. The forward pass is unchanged.
+    # Keep the history replay in IEEE for narrow gated scans. With
+    # the smaller VJP tiles the causal product can stay in its native
+    # precision, including when the history dot is saved.
     REPLAY_FP32: tl.constexpr = AD_CHUNK > 0 and HAS_Z and x_ptr.dtype.element_ty != tl.float32
     pid_bc = tl.program_id(axis=1)
     pid_c = pid_bc // batch
@@ -146,7 +146,19 @@ def _chunk_scan_fwd_kernel(
             C = tl.load(C_ptrs, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate), other=0.0)
             prev_states = tl.load(prev_states_ptrs, mask=(offs_k_dstate[:, None] < dstate) & (offs_n[None, :] < hdim), other=0.0)
             prev_states = prev_states.to(C_ptr.dtype.element_ty)
-            acc = _scan_product(C, prev_states, REPLAY_FP32) * scale_m[:, None]
+            history = _scan_product(C, prev_states, REPLAY_FP32)
+            if history_ptr is not None:
+                # The derivative of scale_m needs the product *before*
+                # scaling. Save that exact FP32 result in the forward
+                # program so its two input adjoints still come from AD.
+                history_ptr += pid_b * stride_out_batch + pid_c * chunk_size * stride_out_seqlen + pid_h * stride_out_head
+                ptrs = history_ptr + offs_m[:, None] * stride_out_seqlen + offs_n[None, :] * stride_out_hdim
+                valid = (offs_m[:, None] < chunk_size_limit) & (offs_n[None, :] < hdim)
+                if AD_CHUNK:
+                    history = vtc.saved_value(history, tl.load(ptrs, mask=valid, other=0.0))
+                else:
+                    tl.store(ptrs, history, mask=valid)
+            acc = history * scale_m[:, None]
         else:
             for k in range(0, AD_STATE if AD_STATE else dstate, BLOCK_SIZE_K):
                 C = tl.load(C_ptrs + k * stride_C_dstate, mask=(offs_m[:, None] < chunk_size_limit) & (offs_k_dstate[None, :] < dstate - k), other=0.0)
@@ -182,7 +194,7 @@ def _chunk_scan_fwd_kernel(
             cb = tl.where(mask, cb, 0.0)
         cb = cb.to(x_ptr.dtype.element_ty)
         x = tl.load(x_ptrs + k * stride_x_seqlen, mask=(offs_k[:, None] < chunk_size_limit - k) & (offs_n[None, :] < hdim), other=0.0)
-        acc += _scan_product(cb, x, REPLAY_FP32)
+        acc += _scan_product(cb, x, REPLAY_FP32 and BLOCK_SIZE_DSTATE > 128)
 
     offs_out_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_out_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -1293,7 +1305,7 @@ def _chunk_scan_bwd_ddAcs_prev_kernel(
     tl.atomic_add(ddA_cumsum_ptrs, ddA_cs, mask=offs_m < chunk_size)
 
 
-def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=None):
+def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=None, history=None):
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
     _, _, ngroups, dstate = C.shape
@@ -1309,6 +1321,9 @@ def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=Non
     assert states.shape == (batch, nchunks, nheads, headdim, dstate)
     if seq_idx is not None:
         assert seq_idx.shape == (batch, seqlen)
+    if history is not None:
+        assert history.shape == x.shape and history.is_contiguous()
+        assert history.dtype == torch.float32 and dstate <= 128
     # Allocates output.
     out = torch.empty(batch, seqlen, nheads, headdim, device=x.device, dtype=x.dtype)
     if z is not None:
@@ -1343,8 +1358,19 @@ def _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=Non
         HAS_Z=z is not None,
         HAS_SEQ_IDX=seq_idx is not None,
         IS_TRITON_22=TRITON_22,
+        history_ptr=history,
     )
     return out, out_x
+
+
+def _chunk_scan_fwd_training(cb, x, dt, dA_cumsum, C, states, D=None, z=None, seq_idx=None):
+    # Standalone training can retain one additional FP32 tensor for a
+    # multi-tile scan. Combined SSD keeps its original recomputation policy.
+    history = None
+    if dt.shape[-1] > 64 and C.shape[-1] <= 128 and (z is not None or x.dtype == torch.float32):
+        history = torch.empty(x.shape, device=x.device, dtype=torch.float32)
+    out, out_x = _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D, z, seq_idx, history)
+    return out, (out_x, history)
 
 
 # The causal and history products need several tiles in reverse. Keep
@@ -1383,7 +1409,8 @@ def _scan_reverse(has_d, has_z):
     )
 
 
-def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_idx=None, out_x=None, recompute=None):
+def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_idx=None, out_x=None, recompute=None,
+                    history=None):
     """VJP of the scan alone. The caller handles the separate CB product."""
     batch, seqlen, nheads, headdim = x.shape
     _, _, nchunks, chunk_size = dt.shape
@@ -1393,6 +1420,9 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
     assert cb.shape == (batch, nchunks, ngroups, chunk_size, chunk_size)
     assert dt.shape == dA_cumsum.shape == (batch, nheads, nchunks, chunk_size)
     assert states.shape == (batch, nchunks, nheads, headdim, dstate)
+    if history is not None:
+        assert history.shape == x.shape and history.is_contiguous()
+        assert history.dtype == torch.float32 and dstate <= 128
     if z is not None:
         assert z.shape == out_x.shape == x.shape
         out_x = out_x.contiguous()
@@ -1444,6 +1474,7 @@ def _chunk_scan_vjp(cb, x, dt, dA_cumsum, C, states, dout, D=None, z=None, seq_i
             HAS_Z=z is not None, HAS_SEQ_IDX=seq_idx is not None,
             BLOCK_SIZE_DSTATE=max(triton.next_power_of_2(dstate), 16),
             IS_TRITON_22=TRITON_22, AD_CHUNK=chunk_size, AD_STATE=dstate, PRIVATE=private,
+            history_ptr=vtc.Const(history),
         )
     if private:
         dcb, dx, ddt, dlogs, dC, dstates, dD, dz = grads
@@ -1938,16 +1969,16 @@ class ChunkScanFn(torch.autograd.Function):
         if D is not None and D.stride(-1) != 1:
             D = D.contiguous()
         CB = _bmm_chunk_fwd(C, B, chunk_size)
-        out, out_x = _chunk_scan_fwd(CB, x, dt, dA_cumsum, C, prev_states, D=D, z=z)
-        ctx.save_for_backward(out if z is None else out_x, B, C, CB, x, dt, dA_cumsum, prev_states, D, z)
+        out, (out_x, history) = _chunk_scan_fwd_training(CB, x, dt, dA_cumsum, C, prev_states, D=D, z=z)
+        ctx.save_for_backward(out if z is None else out_x, B, C, CB, x, dt, dA_cumsum, prev_states, D, z, history)
         return out
 
     @staticmethod
     def backward(ctx, dout):
-        out, B, C, CB, x, dt, dA_cumsum, prev_states, D, z = ctx.saved_tensors
+        out, B, C, CB, x, dt, dA_cumsum, prev_states, D, z, history = ctx.saved_tensors
         dCB, dx, ddt, ddA, dC, dprev, dD, dz = _chunk_scan_vjp(
             CB, x, dt, dA_cumsum, C, prev_states, dout, D=D, z=z,
-            out_x=out if z is not None else None,
+            out_x=out if z is not None else None, history=history,
         )
         dC_product, dB = _bmm_chunk_vjp(C, B, dCB.to(CB.dtype))
         return dB, dC + dC_product, dx, ddt, ddA, dprev, dD, dz

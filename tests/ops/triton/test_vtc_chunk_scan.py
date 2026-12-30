@@ -9,7 +9,9 @@ from mamba_ssm.ops.triton.ssd_chunk_scan import (
 )
 
 
-@pytest.mark.parametrize("mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short", "long"])
+@pytest.mark.parametrize(
+    "mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short", "long", "long-half", "long-plain"]
+)
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(941)
@@ -17,9 +19,10 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     if mode == "short":
         # Cover a gated chunk shorter than the widest reverse K tile.
         c, p, mode = 32, 48, "gate"
-    if mode == "long":
-        # A narrow gated chunk spans several causal K tiles.
-        c, p, n, mode = 128, 64, 64, "bf16"
+    if mode.startswith("long"):
+        # Multiple causal K tiles, with and without a gate.
+        c, p, n = 128, 64, 64
+        mode = {"long": "bf16", "long-half": "fp16", "long-plain": "plain"}[mode]
     mixed = mode == "mixed"
     gated_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mode)
     double_scalars = mode == "double"
@@ -60,6 +63,15 @@ def test_vtc_chunk_scan(mode, monkeypatch):
             D = torch.randn(h, p, device="cuda")
             values += [D.double() if double_scalars else D, rand(t, h, p).to(x.dtype)]
         out = chunk_scan(*(v.requires_grad_() for v in values))
+        history = out.grad_fn.saved_tensors[-1]
+        if c > 64:
+            assert history.shape == x.shape and history.dtype == torch.float32
+            q = C.reshape(1, 2, c, g, n).repeat_interleave(h // g, dim=3)
+            product = torch.einsum("bcihn,bchpn->bcihp", q.double(), states.double())
+            torch.testing.assert_close(history.double(), product.reshape_as(x), atol=3e-6, rtol=3e-6)
+            saved = history.clone()
+        else:
+            assert history is None
         if gated_dtype is not None:
             assert out.dtype == gated_dtype
             assert out.grad_fn.saved_tensors[0].dtype == torch.float32
@@ -109,6 +121,8 @@ def test_vtc_chunk_scan(mode, monkeypatch):
             grads = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids)[:-1]
         else:
             grads = torch.autograd.grad(out, values, seed, retain_graph=True)
+            if history is not None:
+                assert torch.equal(history, saved)
         if mixed:
             for _ in range(3):
                 again = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids)[:-1]
