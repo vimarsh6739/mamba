@@ -8,7 +8,7 @@ from mamba_ssm.ops.triton.ssd_chunk_state import (
 )
 
 
-@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed", "double"])
+@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed", "double", "short"])
 def test_vtc_chunk_state(mode, monkeypatch):
     mixed = mode == "mixed"
     packed = mixed or mode == "packed"
@@ -16,6 +16,10 @@ def test_vtc_chunk_state(mode, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
     torch.manual_seed(173)
     t, h, c, d, n = (231, 4, 128, 80, 80) if mixed else (103, 4, 64, 48, 32)
+    if mode == "short":
+        # Exercise a partial final chunk with K tiles wider than a chunk
+        # and tails in both output dimensions.
+        t, c, d, n = 49, 32, 33, 17
     B = torch.randn(2, t, 2, n, device="cuda") * 0.2
     x = torch.randn(2, t, h, d, device="cuda")
     if mixed:

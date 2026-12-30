@@ -762,8 +762,29 @@ def _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=None, states=None, states_in_f
     return states
 
 
+# A full chunk on K saves a forward loop and its tape on short chunks.
+# Keep the output tile small enough for both adjoint dots to fit in registers.
+_chunk_state_reverse_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config(dict(BLOCK_SIZE_M=m, BLOCK_SIZE_N=n, BLOCK_SIZE_K=k),
+                      num_warps=w, num_stages=1)
+        for m, n, k, w in (
+            (16, 16, 32, 2),
+            (16, 16, 32, 4),
+            (16, 16, 64, 4),
+            (16, 16, 64, 8),
+            (32, 16, 32, 4),
+            (32, 32, 32, 4),
+            (32, 32, 64, 8),
+        )
+    ]),
+    key=["hdim", "dstate", "chunk_size", "seqlen", "nheads_ngroups_ratio", "HAS_SEQ_IDX", "PRIVATE"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_chunk_state_fwd_kernel.fn)
+
+
 _chunk_state_reverse = vtc.autodiff(
-    _chunk_state_fwd_kernel, fast_math=True,
+    _chunk_state_reverse_primal, fast_math=True,
     zeroed_grad_args=("x_ptr", "b_ptr", "dt_ptr", "dA_cumsum_ptr"),
 )
 
@@ -784,7 +805,7 @@ def _chunk_state_vjp(B, x, dt, dA_cumsum, dstates, seq_idx=None):
     private = use_deterministic_mode()
     ratio = nheads // ngroups
     if private:
-        m, n = tile_bounds(_chunk_state_fwd_kernel, headdim, dstate)
+        m, n = tile_bounds(_chunk_state_reverse_primal, headdim, dstate)
         B, x = repeat_input(B, m, ratio), repeat_input(x, n)
         dt, dA = repeat_input(dt, m * n), repeat_input(dA, m * n)
     dx, dB, ddt, ddA = (
