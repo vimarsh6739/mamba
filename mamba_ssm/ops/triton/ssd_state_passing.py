@@ -44,6 +44,7 @@ def _state_passing_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     PRIVATE_DECAY: tl.constexpr = False,
+    history_ptr=None,
 ):
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
@@ -80,6 +81,12 @@ def _state_passing_fwd_kernel(
             seq_idx_new = tl.load(seq_idx_ptr + (min((c + 1) * chunk_size, seqlen) - 1) * stride_seq_idx_seqlen)
             scale = tl.where(seq_idx_new == seq_idx, scale, 0.0)
             seq_idx = seq_idx_new
+        # out[:, c] is the entering state, before multiplying by scale.
+        if history_ptr is not None:
+            hist = history_ptr + pid_b * stride_out_batch + pid_h * stride_out_head
+            offset = c.to(tl.int64) * stride_out_chunk + offs_m * stride_out_dim
+            h = tl.load(hist + offset, mask=offs_m < dim, other=0.)
+            states = vtc.saved_value(states, h.to(tl.float32))
         states = scale * states + new_states
         if c < nchunks - 1:
             tl.store(out_ptrs, states, mask=offs_m < dim)
@@ -130,11 +137,17 @@ def _state_passing_fwd(states, dA_chunk_cumsum, initial_states=None, seq_idx=Non
 
 
 def _state_passing_vjp(states, dA_chunk_cumsum, dout, dfinal_states=None,
-                       initial_states=None, seq_idx=None, chunk_size=None):
+                       initial_states=None, seq_idx=None, chunk_size=None, history=None):
     """Pull back both outputs from the original (unshifted) chunk inputs."""
     batch, nchunks, nheads, dim = states.shape
     states, dA, dout = states.contiguous(), dA_chunk_cumsum.contiguous(), dout.contiguous()
     assert dA.shape == (batch, nheads, nchunks) and dout.shape == states.shape
+    if history is not None:
+        assert history.shape == states.shape and history.is_contiguous()
+        # The recurrence is in FP32. A rounded FP16 or BF16 output
+        # cannot substitute for the state used in the forward.
+        if history.dtype not in (torch.float32, torch.float64):
+            history = None
     if dfinal_states is None:
         dfinal_states = states.new_zeros((batch, nheads, dim), dtype=torch.float32)
     else:
@@ -169,6 +182,7 @@ def _state_passing_vjp(states, dA_chunk_cumsum, dout, dfinal_states=None,
             *(init.stride() if init is not None else (0, 0, 0)),
             *(seq_idx.stride() if seq_idx is not None else (0, 0)),
             HAS_INITSTATES=init is not None, HAS_SEQ_IDX=seq_idx is not None, PRIVATE_DECAY=private,
+            history_ptr=vtc.Const(history),
         )
     if private:
         ddA = ddA.view(tiles, batch, nheads, nchunks).sum(0)
@@ -184,13 +198,14 @@ class StatePassingFn(torch.autograd.Function):
         if states.stride(-1) != 1:
             states = states.contiguous()
         out, final_states = _state_passing_fwd(states, dA_chunk_cumsum, initial_states)
-        ctx.save_for_backward(states, dA_chunk_cumsum, initial_states)
+        history = out if out.dtype in (torch.float32, torch.float64) else None
+        ctx.save_for_backward(states, dA_chunk_cumsum, initial_states, history)
         return out, final_states
 
     @staticmethod
     def backward(ctx, dout, dfinal_states):
-        states, dA, initial_states = ctx.saved_tensors
-        return _state_passing_vjp(states, dA, dout, dfinal_states, initial_states)
+        states, dA, initial_states, history = ctx.saved_tensors
+        return _state_passing_vjp(states, dA, dout, dfinal_states, initial_states, history=history)
 
 
 def state_passing(states, dA_chunk_cumsum, initial_states=None):

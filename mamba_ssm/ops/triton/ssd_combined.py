@@ -430,7 +430,7 @@ def _mamba_chunk_scan_combined_bwd(dout, x, dt, A, B, C, out, chunk_size, D=None
     dchunks, dlast, dinitial = _state_passing_vjp(
         chunks.flatten(-2), logs[..., -1], dstates.flatten(-2),
         dfinal_states=dfinal_states.flatten(-2) if dfinal_states is not None else None,
-        initial_states=initial, seq_idx=seq_idx, chunk_size=chunk_size,
+        initial_states=initial, seq_idx=seq_idx, chunk_size=chunk_size, history=states,
     )
     dB_state, dx_state, step_state, log_state = _chunk_state_vjp(
         B, x, steps, logs, dchunks.view_as(chunks), seq_idx=seq_idx,
