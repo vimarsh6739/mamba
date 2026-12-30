@@ -99,6 +99,12 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
             got = torch.autograd.grad(result[i], args, seeds[i], retain_graph=True)
         else:
             got = torch.autograd.grad(result, args, seeds, retain_graph=True)
+        if variant in ("parallel", "double"):
+            assert got[0].data_ptr() == got[3].data_ptr() == got[4].data_ptr()
+        elif variant in ("scale", "mixed", "dropout"):
+            assert got[0].data_ptr() != got[3].data_ptr()
+            if variant == "dropout":
+                assert got[0].data_ptr() != got[4].data_ptr()
         if private:
             for _ in range(3):
                 again = torch.autograd.grad(result, args, seeds, retain_graph=True)
@@ -106,6 +112,24 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
         for g, expected in zip(got, want, strict=True):
             torch.testing.assert_close(g, expected, atol=2e-5, rtol=1e-5)
         assert all(torch.equal(v, w) for v, w in zip(seeds + args, copies + initial))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_parallel_shared_argument(dtype):
+    # The same tensor can occupy two argument slots. Autograd must add
+    # the two identical VJPs, even if they share the generated result.
+    torch.manual_seed(74)
+    x = torch.randn(16, 128, device="cuda", dtype=dtype, requires_grad=True)
+    residual = torch.randn_like(x, requires_grad=True)
+    w = torch.randn(128, device="cuda")
+    y = layer_norm_fn(x, w, None, residual=residual, x1=x)
+    seed = torch.randn_like(y)
+    dx, dr = torch.autograd.grad(y, (x, residual), seed, retain_graph=True)
+    torch.testing.assert_close(dx, dr * 2, rtol=0, atol=0)
+    y.backward(seed)
+    assert x.grad.data_ptr() != residual.grad.data_ptr()
+    torch.testing.assert_close(x.grad, dx)
+    torch.testing.assert_close(residual.grad, dr)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

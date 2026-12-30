@@ -477,9 +477,20 @@ def _layer_norm_bwd(
         gradients[name] = grad
         return vtc.Duplicated(tensor, grad)
 
+    # Identically typed inputs added without scaling or dropout have
+    # the same cotangent. Reuse X's generated gradient as in the upstream
+    # binding, keeping the other summands as passive primal inputs.
+    same_grad = []
+
+    def summand(name, tensor):
+        if tensor is not None and tensor.dtype == x.dtype and rowscale is None and dropout_p == 0.0:
+            same_grad.append(name)
+            return vtc.Const(tensor.contiguous())
+        return bind(name, tensor)
+
     args = (
         bind("X", x), output, bind("W", weight, True), bind("B", bias, True),
-        bind("RESIDUAL", residual), bind("X1", x1),
+        summand("RESIDUAL", residual), summand("X1", x1),
         bind("W1", weight1, True), bind("B1", bias1, True),
         vtc.DuplicatedNoNeed.from_seed(dy1.contiguous()) if dy1 is not None else None,
         vtc.DuplicatedNoNeed.from_seed(dresidual.contiguous()) if dresidual is not None else None,
@@ -498,6 +509,8 @@ def _layer_norm_bwd(
             AFFINE_PARTIALS=partials if partials < M else 0, DETERMINISTIC=private,
             SavedResidual=vtc.Const(saved_residual),
         )
+    for name in same_grad:
+        gradients[name] = gradients["X"]
     for name in ("W", "B", "W1", "B1"):
         if name in gradients:
             gradients[name] = gradients[name].sum(0)
