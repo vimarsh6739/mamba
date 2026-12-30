@@ -1373,7 +1373,12 @@ def _chunk_scan_fwd_training(cb, x, dt, dA_cumsum, C, states, D=None, z=None, se
     # Standalone training can retain one additional FP32 tensor for a
     # multi-tile scan. Combined SSD keeps its original recomputation policy.
     history = None
-    if dt.shape[-1] > 64 and C.shape[-1] <= 128 and (z is not None or x.dtype == torch.float32):
+    # On long chunks with a large state even the ungated narrow VJP
+    # can spill while replaying the K tiles. Save four bytes per element
+    # of x on this path too, reusing the existing store in the primal.
+    long_history = (128 < dt.shape[-1] <= 256 and 64 < C.shape[-1] <= 128
+                    and x.shape[-1] >= 64 and x.dtype in (torch.float16, torch.bfloat16))
+    if dt.shape[-1] > 64 and C.shape[-1] <= 128 and (z is not None or x.dtype == torch.float32 or long_history):
         history = torch.empty(x.shape, device=x.device, dtype=torch.float32)
     out, out_x = _chunk_scan_fwd(cb, x, dt, dA_cumsum, C, states, D, z, seq_idx, history)
     return out, (out_x, history)

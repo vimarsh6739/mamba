@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from mamba_ssm.ops.triton.ssd_chunk_scan import (
     _chunk_scan_fwd,
+    _chunk_scan_fwd_training,
     _chunk_scan_vjp,
     _prune_scan_tiles,
     _scan_reverse,
@@ -36,7 +37,7 @@ def test_prune_scan_tiles():
 @pytest.mark.parametrize(
     "mode", ["gate", "plain", "flat", "packed", "mixed", "fp16", "bf16", "double", "short", "long", "long-half",
              "long-plain", "wide", "wide-half", "wide-state", "wide-plain", "wide-warps",
-             "wide-float", "wide-square"]
+             "wide-float", "wide-square", "wide-saved", "wide-saved-half", "wide-packed"]
 )
 def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
@@ -49,15 +50,21 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         # Multiple causal K tiles, with and without a gate.
         c, p, n = 128, 64, 64
         mode = {"long": "bf16", "long-half": "fp16", "long-plain": "plain"}[mode]
-    plain_half = mode == "wide-plain"
+    unsaved = mode == "wide-plain"
+    packed_half = mode == "wide-packed"
+    plain_half = unsaved or mode.startswith("wide-saved")
     if mode.startswith("wide"):
         # Run each new tile, with both saved and recomputed history. The
         # last K tile is partial for the wider state dimension.
         m, w, s = {"wide": (32, 4, 3), "wide-half": (32, 4, 4), "wide-state": (64, 4, 1),
                    "wide-plain": (64, 4, 3), "wide-warps": (64, 8, 4),
+                   "wide-saved": (64, 4, 3), "wide-saved-half": (64, 4, 3),
+                   "wide-packed": (64, 4, 3),
                    "wide-float": (16, 2, 2), "wide-square": (32, 4, 2)}[mode]
         c, p, n = (128, 64, 64) if m == 32 and s != 2 else (256, 64, 113)
-        mode = "gate" if s == 2 else "fp16" if mode == "wide-half" else "bf16"
+        if unsaved:
+            c = 128
+        mode = "gate" if s == 2 else "fp16" if mode.endswith("-half") else "bf16"
         configs = [
             cfg for cfg in _scan_reverse_primal.configs
             if cfg.kwargs["BLOCK_SIZE_N"] == (32 if s == 2 else 64)
@@ -65,7 +72,7 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         ]
         assert len(configs) == 1
         monkeypatch.setattr(_scan_reverse_primal, "configs", configs)
-        monkeypatch.setattr(_scan_reverse(not plain_half, not plain_half), "cache", {})
+        monkeypatch.setattr(_scan_reverse(not plain_half, not (plain_half or packed_half)), "cache", {})
     mixed = mode == "mixed"
     narrow = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(mode)
     double_scalars = mode == "double"
@@ -74,6 +81,8 @@ def test_vtc_chunk_scan(mode, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if mixed else "0")
     if mixed:
         c, p = 128, 80
+        mode = "packed"
+    if packed_half:
         mode = "packed"
     t = 2 * c - 25 if mode == "packed" else 2 * c
 
@@ -89,14 +98,22 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         # The primal's roundoff guard should pass gradients at equality.
         logs.zero_()
     C, states = rand(t, g, n) * 0.2, rand(2, h, p, n) * 0.2
-    if mixed:
+    if mixed or packed_half:
         x, C, states = (v.bfloat16() for v in (x, C, states))
     if mode == "packed":
         ids = (torch.arange(t, device="cuda") // 43).int()[None, :]
         cb = rand(2, g, c, c) * 0.1
         D = torch.randn(h, device="cuda")
         values = [cb, x, dt, logs, C, states, D]
-        out, _ = _chunk_scan_fwd(*values, seq_idx=ids)
+        if packed_half:
+            # Public chunk_scan requires complete chunks. Check the
+            # internal training path on a partial packed sequence.
+            out, (_, history) = _chunk_scan_fwd_training(*values, seq_idx=ids)
+            assert history.shape == x.shape and history.dtype == torch.float32
+            saved = history.clone()
+        else:
+            out, _ = _chunk_scan_fwd(*values, seq_idx=ids)
+            history = None
     else:
         B = rand(t, g, n) * 0.2
         if narrow is not None:
@@ -107,7 +124,7 @@ def test_vtc_chunk_scan(mode, monkeypatch):
             values += [D.double() if double_scalars else D, rand(t, h, p).to(x.dtype)]
         out = chunk_scan(*(v.requires_grad_() for v in values))
         history = out.grad_fn.saved_tensors[-1]
-        if c > 64 and not plain_half:
+        if c > 64 and not unsaved:
             assert history.shape == x.shape and history.dtype == torch.float32
             q = C.reshape(1, 2, c, g, n).repeat_interleave(h // g, dim=3)
             product = torch.einsum("bcihn,bchpn->bcihp", q.double(), states.double())
@@ -161,7 +178,9 @@ def test_vtc_chunk_scan(mode, monkeypatch):
         copy = seed.clone()
         want = torch.autograd.grad(ref, leaves, seed.double(), retain_graph=True)
         if mode == "packed":
-            grads = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids)[:-1]
+            grads = _chunk_scan_vjp(*values[:6], seed, D=D, seq_idx=ids, history=history)[:-1]
+            if history is not None:
+                assert torch.equal(history, saved)
         else:
             grads = torch.autograd.grad(out, values, seed, retain_graph=True)
             if history is not None:
