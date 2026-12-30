@@ -425,7 +425,7 @@ _norm_reverse_primal = triton.autotune(
     configs=autotune_configs([
         triton.Config({"BLOCK_M": m}, num_warps=w, num_stages=1)
         for m, w in ((1, 1), (1, 2), (1, 4), (1, 8), (1, 16), (1, 32),
-                     (2, 4), (2, 8), (4, 2), (4, 4), (4, 8), (4, 16), (8, 4), (8, 8))
+                     (2, 4), (2, 8), (4, 2), (4, 4), (4, 8), (4, 16), (8, 4), (8, 8), (8, 16))
     ]),
     key=["M", "N", "HAS_RESIDUAL", "STORE_RESIDUAL_OUT", "IS_RMS_NORM", "HAS_BIAS",
          "HAS_DROPOUT", "HAS_ROWSCALE", "HAS_X1", "HAS_W1", "HAS_B1",

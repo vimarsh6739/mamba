@@ -11,8 +11,17 @@ def prune_norm_tiles(configs, named_args, **kwargs):
     if args.get("HAS_DROPOUT"):
         # Avoid replicating the random-number generator in an unrolled tile.
         return [cfg for cfg in configs if cfg.kwargs["BLOCK_M"] == 1]
-    # Always retain the original one-row path for odd lengths or wide rows.
-    return [
-        cfg for cfg in configs
-        if (m := cfg.kwargs["BLOCK_M"]) == 1 or (rows % m == 0 and m * width <= 8192)
-    ]
+    def keep(cfg):
+        m = cfg.kwargs["BLOCK_M"]
+        if m == 1:
+            return True
+        if rows % m:
+            return False
+        # With immutable input loads scheduled per reverse row, a wide
+        # block can work on eight rows without holding all eight live.
+        # Keep the extra warps for wide vectors, where they pay off.
+        if m == 8 and cfg.num_warps >= 8:
+            return width <= 2048 and (cfg.num_warps == 8 or width == 2048)
+        return m * width <= 8192
+
+    return [cfg for cfg in configs if keep(cfg)]

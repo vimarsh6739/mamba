@@ -5,19 +5,24 @@ import torch.nn.functional as F
 from mamba_ssm.ops.triton.layer_norm import layer_norm_fn, layer_norm_linear_fn
 
 
-@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed", "double", "unrolled"])
+@pytest.mark.parametrize("variant", ["plain", "parallel", "dropout", "scale", "linear", "mixed", "double",
+                                     "unrolled", "wide"])
 @pytest.mark.parametrize("private", [False, True])
 def test_vtc_layer_norm(variant, private, monkeypatch):
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1" if private else "0")
     torch.manual_seed(42)
     n, d = 21, 113
-    if variant == "unrolled":
+    if variant in ("unrolled", "wide"):
         import triton
         from mamba_ssm.ops.triton.layer_norm import _norm_reverse_primal
 
-        n = 768
+        if variant == "wide":
+            n, d = 128, 2039
+            config = triton.Config({"BLOCK_M": 8}, num_warps=16, num_stages=1)
+        else:
+            n = 768
+            config = triton.Config({"BLOCK_M": 4}, num_warps=4, num_stages=1)
         variant = "parallel"
-        config = triton.Config({"BLOCK_M": 4}, num_warps=4, num_stages=1)
         monkeypatch.setattr(_norm_reverse_primal, "configs", [config])
 
     storage = torch.float64 if variant == "double" else torch.float32
@@ -115,11 +120,12 @@ def test_vtc_layer_norm(variant, private, monkeypatch):
 
 
 @pytest.mark.parametrize("rms", [False, True])
-def test_two_warp_norm_partials(rms, monkeypatch):
+@pytest.mark.parametrize("rows,warps", [(4, 2), (8, 8), (8, 16)])
+def test_unrolled_norm_partials(rms, rows, warps, monkeypatch):
     from mamba_ssm.ops.triton.layer_norm import _norm_reverse, _norm_reverse_primal
 
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "0")
-    configs = [c for c in _norm_reverse_primal.configs if c.kwargs["BLOCK_M"] == 4 and c.num_warps == 2]
+    configs = [c for c in _norm_reverse_primal.configs if c.kwargs["BLOCK_M"] == rows and c.num_warps == warps]
     assert len(configs) == 1
     monkeypatch.setattr(_norm_reverse_primal, "configs", configs)
     reverse = _norm_reverse(("X", "W") if rms else ("X", "W", "B"), rms)
