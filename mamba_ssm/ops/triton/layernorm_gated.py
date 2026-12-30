@@ -153,7 +153,7 @@ _gated_reverse_primal = triton.autotune(
     configs=autotune_configs([
         triton.Config({"BLOCK_M": m}, num_warps=w, num_stages=1)
         for m, w in ((1, 1), (1, 2), (1, 4), (1, 8), (2, 1), (2, 4), (2, 8),
-                     (4, 1), (4, 2), (4, 4), (4, 8), (8, 1), (8, 4))
+                     (4, 1), (4, 2), (4, 4), (4, 8), (8, 1), (8, 4), (8, 8), (8, 16))
     ]),
     key=["M", "N", "HAS_BIAS", "HAS_Z", "NORM_BEFORE_GATE", "IS_RMS_NORM",
          "AFFINE_ROW_STRIDE", "AFFINE_PARTIALS", "DETERMINISTIC"],

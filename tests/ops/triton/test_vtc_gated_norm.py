@@ -91,7 +91,7 @@ def test_gated_packed_outputs(rms, before, bias_enabled, private, dtype, monkeyp
         assert all(torch.equal(v, orig) for v, orig in zip(saved, originals))
 
 
-@pytest.mark.parametrize("rows,warps", [(4, 1), (2, 8), (4, 8)])
+@pytest.mark.parametrize("rows,warps", [(4, 1), (2, 8), (4, 8), (8, 8), (8, 16)])
 def test_gated_unrolled_partials(monkeypatch, rows, warps):
     from mamba_ssm.ops.triton.layernorm_gated import _gated_reverse_primal, _gated_vjp
 
@@ -105,6 +105,8 @@ def test_gated_unrolled_partials(monkeypatch, rows, warps):
     monkeypatch.setattr(reverse, "cache", {})
     torch.manual_seed(237)
     m, groups, width = (1024, 8, 63) if warps == 1 else (1024, 2, 1023)
+    if rows == 8:
+        m, groups, width = 768, 2, 2039
     x, z = torch.randn(2, m, groups * width, device="cuda").unbind()
     w, b = torch.randn(2, x.shape[-1], device="cuda").unbind()
     opts = dict(group_size=width, norm_before_gate=False, is_rms_norm=True)
