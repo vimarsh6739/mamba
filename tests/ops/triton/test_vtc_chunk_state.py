@@ -8,7 +8,7 @@ from mamba_ssm.ops.triton.ssd_chunk_state import (
 )
 
 
-@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed"])
+@pytest.mark.parametrize("mode", ["plain", "flat", "packed", "mixed", "double"])
 def test_vtc_chunk_state(mode, monkeypatch):
     mixed = mode == "mixed"
     packed = mixed or mode == "packed"
@@ -22,6 +22,10 @@ def test_vtc_chunk_state(mode, monkeypatch):
         B, x = B.bfloat16(), x.bfloat16()
     dt = torch.rand(2, h, 2, c, device="cuda")
     decay = -(0.01 + dt * 0.1).cumsum(-1)
+    if mode == "double":
+        # The dot accumulator is FP32. Its right operand and decay
+        # parameters can still be stored in double precision.
+        B, dt, decay = B.double(), dt.double(), decay.double()
     if mode == "flat":
         # Zero decay puts every pair on the active clamp boundary.
         decay.zero_()

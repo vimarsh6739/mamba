@@ -787,7 +787,9 @@ def _chunk_state_vjp(B, x, dt, dA_cumsum, dstates, seq_idx=None):
         m, n = tile_bounds(_chunk_state_fwd_kernel, headdim, dstate)
         B, x = repeat_input(B, m, ratio), repeat_input(x, n)
         dt, dA = repeat_input(dt, m * n), repeat_input(dA, m * n)
-    dx, dB, ddt, ddA = (torch.zeros_like(t, dtype=torch.float32) for t in (x, B, dt, dA))
+    dx, dB, ddt, ddA = (
+        torch.zeros_like(t, dtype=torch.promote_types(t.dtype, torch.float32)) for t in (x, B, dt, dA)
+    )
     grid = lambda meta: (triton.cdiv(headdim, meta["BLOCK_SIZE_M"]) *
                          triton.cdiv(dstate, meta["BLOCK_SIZE_N"]), batch * nchunks, nheads)
     with torch.cuda.device(x.device.index):
