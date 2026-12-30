@@ -136,6 +136,22 @@ _bmm_reverse_b = vtc.autodiff(
 _bmm_accumulate_b = vtc.autodiff(_bmm_reverse_primal, fast_math=True)
 
 
+# With one tile over M each (N, K) element of dB has one writer. Every
+# trial can finish its FP32 dot before casting into the final buffer.
+_bmm_full_m_primal = triton.autotune(
+    configs=autotune_configs([
+        triton.Config(dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=n, BLOCK_SIZE_K=64),
+                      num_warps=w, num_stages=1)
+        for n, w in ((16, 4), (16, 8), (32, 4), (32, 8), (64, 8))
+    ]),
+    key=["seqlen", "chunk_size", "K", "ngroups", "IS_CAUSAL", "HAS_SEQ_IDX", "PRIVATE"],
+    do_bench=triton.testing.do_bench_cudagraph,
+)(_bmm_chunk_fwd_kernel.fn)
+_bmm_store_b = vtc.autodiff(
+    _bmm_full_m_primal, fast_math=True, zeroed_grad_args=("b_ptr",),
+)
+
+
 def _bmm_chunk_fwd(a, b, chunk_size, seq_idx=None, causal=False, output_dtype=None):
     """
     Argument:
@@ -199,7 +215,8 @@ def _bmm_chunk_bwd(a, dout, residual=None, out=None):
     # SSD calls once per factor, with the other factor as its only input.
     # The product is linear in b, so its VJP is independent of b's value.
     # Keep its stand-in disjoint from a so VTC can reload a in reverse.
-    _, db = _bmm_chunk_vjp(a, torch.zeros_like(a), dout, only_b=True, residual=residual)
+    _, db = _bmm_chunk_vjp(a, torch.zeros_like(a), dout, only_b=True, residual=residual,
+                           final_cast=out is None or out.dtype == a.dtype)
     if out is not None:
         assert out.shape == a.shape and (out.stride(-1) == 1 or out.stride(1) == 1)
         return out.copy_(db)
@@ -207,7 +224,7 @@ def _bmm_chunk_bwd(a, dout, residual=None, out=None):
 
 
 def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, residual=None,
-                   grads_in_fp32=False):
+                   grads_in_fp32=False, final_cast=False):
     """Differentiate the original chunk product for one or both factors."""
     assert a.shape == b.shape and a.ndim in (3, 4)
     batch, seqlen, *groups, k = a.shape
@@ -226,8 +243,15 @@ def _bmm_chunk_vjp(a, b, dout, seq_idx=None, causal=False, *, only_b=False, resi
         m, n = tile_bounds(_bmm_reverse_primal, chunk_size, chunk_size)
         a, b = repeat_input(a, n), repeat_input(b, m)
     da = None if only_b else torch.zeros_like(a, dtype=torch.promote_types(a.dtype, torch.float32))
-    db = torch.zeros_like(b, dtype=torch.promote_types(b.dtype, torch.float32))
-    if residual is None:
+    # Keep partial sums, residual updates and wider destinations in FP32.
+    # Small chunks benefit from parallelizing the reduction over M.
+    store_b = (only_b and final_cast and not grads_in_fp32 and not private and residual is None
+               and b.dtype in (torch.float16, torch.bfloat16) and b.dtype == a.dtype == dout.dtype
+               and 64 < chunk_size <= 128 and k <= 64)
+    db = torch.zeros_like(b, dtype=b.dtype if store_b else torch.promote_types(b.dtype, torch.float32))
+    if store_b:
+        reverse = _bmm_store_b
+    elif residual is None:
         reverse = _bmm_reverse_b if only_b else _bmm_reverse
     else:
         assert only_b and residual.shape == b[:batch].shape

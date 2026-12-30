@@ -6,6 +6,7 @@ from mamba_ssm.ops.triton.ssd_bmm import (
     _bmm_chunk_bwd,
     _bmm_chunk_fwd,
     _bmm_chunk_fwd_kernel,
+    _bmm_full_m_primal,
     _bmm_reverse_primal,
     _bmm_chunk_vjp,
     init_to_zero,
@@ -86,6 +87,29 @@ def test_bmm_wide_reduction_tail(dtype):
     assert torch.equal(seed, original)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_bmm_final_cast(dtype):
+    # Exact integer products with sums large enough to expose an early cast.
+    gen = torch.Generator(device="cuda").manual_seed(501)
+    a = torch.randint(-32, 33, (2, 211, 48), generator=gen, device="cuda").to(dtype)
+    g = torch.randint(-32, 33, (2, 2, 128, 128), generator=gen, device="cuda").to(dtype)
+    padded = F.pad(a.double(), (0, 0, 0, 45)).view(2, 2, 128, 48)
+    expected = (g.double().transpose(-1, -2) @ padded).view(2, 256, 48)[:, :211].float()
+    assert (expected.to(dtype).float() != expected).any()
+    for seed, want in ((g, expected), (torch.zeros_like(g), torch.zeros_like(expected))):
+        incoming = seed.clone()
+        assert torch.equal(_bmm_chunk_bwd(a, seed), want.to(dtype))
+        out = torch.empty_like(a)
+        assert _bmm_chunk_bwd(a, seed, out=out) is out
+        assert torch.equal(out, want.to(dtype))
+        wide = torch.empty_like(a, dtype=torch.float32)
+        assert _bmm_chunk_bwd(a, seed, out=wide) is wide
+        assert torch.equal(wide, want)
+        bias = torch.full_like(wide, 0.25)
+        assert torch.equal(_bmm_chunk_bwd(a, seed, residual=bias), (want + bias).to(dtype))
+        assert torch.equal(seed, incoming)
+
+
 def test_bmm_init_to_zero_hook():
     # External autotuners may import the original hook, even though the
     # generated BMM initializes its own destinations.
@@ -102,6 +126,10 @@ def test_bmm_reverse_tiles():
 
     assert _bmm_reverse_primal.fn is _bmm_chunk_fwd_kernel.fn
     assert _bmm_reverse_primal is not _bmm_chunk_fwd_kernel
+    assert _bmm_full_m_primal.fn is _bmm_chunk_fwd_kernel.fn
+    for config in _bmm_full_m_primal.configs:
+        assert config.kwargs["BLOCK_SIZE_M"] >= 128
+        assert config.kwargs["BLOCK_SIZE_K"] >= 64
     # Private cotangents must cover every trial, even when the winning
     # configuration or the forward pass would need fewer copies.
     rows, cols = tile_bounds(_bmm_reverse_primal, 103, 65)
