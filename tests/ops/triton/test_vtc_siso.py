@@ -128,7 +128,7 @@ def test_siso_vjp(raw, packed, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "skip,states", [(False, "none"), (True, "none"), (False, "terminal"), (True, "initial")]
+    "skip,states", [(False, "none"), (True, "none"), (False, "terminal"), (True, "initial"), (True, "double")]
 )
 def test_siso_optional_states(skip, states):
     """Partial chunks and heads with independent initial and terminal state flags."""
@@ -154,7 +154,10 @@ def test_siso_optional_states(skip, states):
     else:
         inputs["Z"] = rand(1, t, h, p)
     initial = ()
-    if states != "none":
+    if states == "double":
+        for name in ("Q_bias", "K_bias", "D"):
+            inputs[name] = inputs[name].double()
+    elif states != "none":
         # The model and the upstream test can use BF16 projection biases.
         inputs["Q_bias"] = inputs["Q_bias"].bfloat16()
         inputs["K_bias"] = inputs["K_bias"].bfloat16()

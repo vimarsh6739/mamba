@@ -805,7 +805,10 @@ def _siso_vjp(Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, D, Z, Initial_Stat
     initial = Initial_States if Initial_States is not None else (None,) * 3
     inputs = (Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, D, Z, *initial)
     inputs = tuple(v.contiguous() if v is not None else None for v in inputs)
-    grads = tuple(torch.zeros_like(v, dtype=torch.float32) if v is not None else None for v in inputs)
+    grads = tuple(
+        torch.zeros_like(v, dtype=torch.promote_types(v.dtype, torch.float32)) if v is not None else None
+        for v in inputs
+    )
     active = tuple(vtc.Duplicated(x, dx) if x is not None else None for x, dx in zip(inputs, grads))
     dout = dout.contiguous()
     ds = dk = dv = None
